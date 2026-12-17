@@ -3744,6 +3744,112 @@ struct Engine {
         if (s == 0) adopted();
         p.used = ++park_clock;
     }
+    // ---- a parked conversation into slot 0 in place of slot 0's own (17 Dec 2026, Q4E_PARK_SWAP=0: off). Three Hermes agents at
+    // 330-390k tokens each and a pool of 12000 MiB a card: two parked conversations fit, and slot 0 holds the third. But slot 0's
+    // conversation was parked before the next one came out of the pool, so for that moment the pool had to hold all three, and
+    // each turn's parking threw out the conversation the turn after it needed (13-16 Dec: 420 prompts of up to 368k tokens read
+    // again whole, 9.7 hours of reading). Slot 0's host arrays (K, V and the raw keys, MAXPOS positions each) hold the slot's
+    // conversation at their start and nothing past it, so parked conversation i's host rows go to their far end first (the two
+    // fit side by side when their positions add up to MAXPOS or fewer), its card parts to plain memory; i leaves the pool, slot
+    // 0's conversation is parked in the room that leaves, and i's rows move to the arrays' start. The same bytes as unpark.
+    // Only when parking slot 0's conversation the usual way would throw out a conversation that is not an older form of it
+    bool park_swap(int i) {
+        static const bool on = [] { const char* e = std::getenv("Q4E_PARK_SWAP"); return !(e && std::string(e) == "0"); }();
+        static const int pmin = std::getenv("Q4E_PARK_MIN") ? std::atoi(std::getenv("Q4E_PARK_MIN")) : 256;
+        if (!on || !kv_tier || !park_cap() || i < 0 || i >= (int) park.size() || park[(size_t) i].pin) return false;
+        const std::vector<int> h = slot_hist(0);
+        const int na = (int) h.size(), nb = (int) park[(size_t) i].toks.size();
+        if (na < pmin || (long) na + nb > MAXPOS) return false;
+        for (const Parked& q : park)
+            if (q.toks == h) return false;   // parked already: park_slot makes no room
+        const size_t need = park_bytes(0, na);
+        if (need > park_cap()) return false;
+        // what the usual parking frees without throwing out another conversation: the free room and the older forms of this one
+        // (park_slot's family: a parked conversation sharing at least 90 % of itself with it, not a prompt parked as read)
+        size_t room = park_cap() - park_used;
+        for (size_t j = 0; j < park.size(); ++j) {
+            const Parked& q = park[j];
+            if ((int) j == i || q.pin || q.prompt) continue;
+            const size_t m = std::min(q.toks.size(), h.size());
+            const size_t c = (size_t) (std::mismatch(q.toks.begin(), q.toks.begin() + (long) m, h.begin()).first - q.toks.begin());
+            if (c * 10 >= q.toks.size() * 9) room += q.bytes;
+        }
+        if (room >= need) return false;   // the usual way throws out nothing another prompt needs
+        const auto t0 = std::chrono::steady_clock::now();
+        sync();
+        struct Part {
+            uint8_t* d;
+            size_t n;
+            bool host;
+            size_t cap;   // host: the array's bytes (MAXPOS positions)
+        };
+        std::vector<Part> parts[2];
+        std::vector<uint8_t> cardb[2];
+        for (auto& kc : k) {
+            std::vector<Part>& v = parts[kc.c];
+            each_slot_buf(kc, 0, nb, [&](void* d, size_t n, bool, bool host) { v.push_back({(uint8_t*) d, n, host, 0}); });
+            size_t j = 0, cb = 0;
+            each_slot_buf(kc, 0, MAXPOS, [&](void*, size_t n, bool, bool host) {
+                if (j < v.size() && v[j].host == host) v[j].cap = n;
+                ++j;
+            });
+            if (j != v.size()) return false;   // (cannot be: the same buffers at any length)
+            for (const Part& q : v) {
+                // a host array's rows are linear in the positions: slot 0's conversation takes n / nb * na bytes at its start
+                if (q.host && q.cap < q.n + q.n / (size_t) nb * (size_t) na) return false;
+                if (!q.host) cb += q.n;
+            }
+            cardb[kc.c].resize(cb);
+        }
+        Parked p = park[(size_t) i];
+        // 1. i's bytes out of the pool: host rows to the far end of their arrays, card parts to cardb (a thread a card)
+        auto stage = [&](int c) {
+            size_t o = 0, co = 0;
+            for (const Part& q : parts[c]) {
+                if (q.host) std::memcpy(q.d + q.cap - q.n, p.h[c] + o, q.n);
+                else std::memcpy(cardb[c].data() + co, p.h[c] + o, q.n), co += q.n;
+                o += q.n;
+            }
+        };
+        {
+            std::thread t1(stage, (int) k[1].c);
+            stage(k[0].c);
+            t1.join();
+        }
+        // 2. i out of the pool, slot 0's conversation parked in the room
+        park_used -= p.bytes;
+        park.erase(park.begin() + i);
+        park_slot(0);
+        // 3. i's rows to the start of slot 0's arrays (memmove: the two can overlap), its card parts to the cards
+        auto place = [&](int c) {
+            for (const Part& q : parts[c])
+                if (q.host) std::memmove(q.d, q.d + q.cap - q.n, q.n);
+        };
+        {
+            std::thread t1(place, (int) k[1].c);
+            place(k[0].c);
+            t1.join();
+        }
+        for (auto& kc : k) {
+            CK(cudaSetDevice(kc.dev));
+            size_t co = 0;
+            for (const Part& q : parts[kc.c])
+                if (!q.host) {
+                    CK(cudaMemcpyAsync(q.d, cardb[kc.c].data() + co, q.n, cudaMemcpyHostToDevice, kc.st));
+                    co += q.n;
+                }
+        }
+        sync();
+        if (!kv_reident(nb)) kv_empty();
+        sync();
+        slot_hist(0) = p.toks;
+        set_slot_images(0, p.geo);
+        adopted();
+        std::fprintf(stderr, "q4e: slot 0's conversation (%d tokens) parked and a parked one (%d tokens) into slot 0 in %.1f ms, swapped "
+                             "through the far end of slot 0's arrays (parking first would have thrown out another)\n", na, nb,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        return true;
+    }
     double t_cap = 0;   // seconds in capture_multi
     int n_cap = 0;
     // the graphs of multi windows of 1 .. TS rows (any layout: the kernels read it from d_mt / d_mtm), the window's and, with the
@@ -4693,19 +4799,24 @@ class Served : public ServeEngine {
             if (own < (int) en.hist.size()) en.park_slot(0);   // the read keeps only the shared start of slot 0's conversation
             return;
         }
+        bool swapped = false;
         if (own < (int) en.hist.size()) {
+            // (17 Dec) when parking slot 0's conversation first would throw out another one, the parked one comes in in its place
+            if (from_park) swapped = en.park_swap(pi);
             // parking slot 0 can throw parked conversations out and moves the others' indices: the one found is the last to go, and
             // is looked up again (6 Dec: the index from before the parking went to unpark)
-            if (from_park) en.park_touch(pi);
-            en.park_slot(0);
-            if (from_park) {
-                pi = en.park_find(ids, n - 1, plen);
-                from_park = pi >= 0 && plen > (best >= 0 ? bl : keep + 64);
-                if (best < 0 && !from_park) return;
+            if (!swapped) {
+                if (from_park) en.park_touch(pi);
+                en.park_slot(0);
+                if (from_park) {
+                    pi = en.park_find(ids, n - 1, plen);
+                    from_park = pi >= 0 && plen > (best >= 0 ? bl : keep + 64);
+                    if (best < 0 && !from_park) return;
+                }
             }
         }
         if (from_park) {
-            en.unpark(pi, 0);
+            if (!swapped) en.unpark(pi, 0);
             best = -1, bl = plen;
         } else {
             en.copy_slot(best, 0, (int) en.slot_hist(best).size());
