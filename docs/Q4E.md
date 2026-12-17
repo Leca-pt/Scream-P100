@@ -494,6 +494,32 @@ Two things we measured that the knobs do not say:
   the oldest still goes first). The pool's size is the main lever: a conversation that must not be thrown out has to
   stay within reach of one of the cards' slots.
 
+### Swapped, not thrown out (17 Dec 2026)
+
+Three Hermes agents with conversations of 330-390k tokens each and a pool of 12000 MiB a card: two parked conversations fit, and
+slot 0 holds the third. But slot 0's conversation was parked before the next one came out of the pool, so for that moment the
+pool had to hold all three, and each turn's parking threw out the conversation the turn after it needed. In three days of our
+server's log that was 420 prompts of up to 368k tokens read again whole: 9.7 hours of reading.
+
+- **The swap:** when parking slot 0's conversation the usual way would throw out another conversation (not an older form of
+  it), the parked conversation the prompt goes on from comes in in its place. Its host rows go to the far end of slot 0's host
+  arrays first (they hold `--max-context` positions, and the two conversations fit side by side when their positions add up to
+  that or fewer), its card parts to plain memory; it leaves the pool, slot 0's conversation is parked in the room that leaves,
+  and its rows move to the arrays' start. The same bytes as bringing it back the usual way. `Q4E_PARK_SWAP=0` turns it off.
+- **Parks that never cost another conversation:** a prompt parked as read, and a dead branch (slot 0's conversation when the
+  next prompt shares 90 % or more of it: a turn cut at the thinking budget and sent again with a wrap-up, a tool call written
+  again) throw out only older forms of themselves. Before, the dead branch of one agent threw out the other agent's
+  conversation. `Q4E_PARK_PROMPT_EVICT=1`: as before.
+
+`bench/two_agents.py` (two agents, 8 turns each, one at a time, greedy), through Strata's server, 125 W, our four-chat config:
+
+| Pool a card | Prompt tokens read again | The 16 calls | Replies |
+|---|---:|---:|---|
+| 6000 MiB (nothing thrown out), before | 133,018 | 151.7 s | the reference |
+| 6000 MiB, now | 133,018 | 152.1 s | the same, 16 of 16 |
+| 1200 MiB, before | 362,964 | 259.2 s | |
+| 1200 MiB, now (10 swaps) | **145,585** | **148.3 s** | the same in every call that kept as much |
+
 ## Pictures
 
 The profile runs Strata's picture encoder (`strata-vision`, Unsloth's `mmproj-F16.gguf`, on the CPU) as for `strata-split-2`;
