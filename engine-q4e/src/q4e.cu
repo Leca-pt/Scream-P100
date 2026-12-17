@@ -3583,7 +3583,9 @@ struct Engine {
     // slot s's conversation into the parked ones (none shorter than Q4E_PARK_MIN, 256; not twice; the oldest go to make room).
     // at_ckpt (slot 0): as it was at its checkpoint (ck_pos: a prompt read's last token but one; its rows up to there and the
     // recurrent states the checkpoint holds), so the same prompt sent again reads only its last token
-    void park_slot(int s, bool at_ckpt = false) {
+    // soft (17 Dec): a conversation the next prompt goes on from up to 90 % or more of it (a turn cut at the thinking budget and sent
+    // again with a wrap-up, a tool call written again): parked only into room older forms of it leave, never at another's cost
+    void park_slot(int s, bool at_ckpt = false, bool soft = false) {
         const long guard = park_guard;   // (one park_slot only, whatever it does)
         park_guard = -1;
         static const int pmin = std::getenv("Q4E_PARK_MIN") ? std::atoi(std::getenv("Q4E_PARK_MIN")) : 256;
@@ -3640,7 +3642,11 @@ struct Engine {
                 continue;
             }
             long o = pick(true);
-            if (o < 0) o = pick(false);
+            // (17 Dec) a prompt parked as read throws out only older forms of itself, never another conversation: in two_agents.py
+            // with a small pool, the prompt park of the turn a swap had brought in threw out the conversation the swap had just
+            // parked, and that agent's next turn was read whole (Q4E_PARK_PROMPT_EVICT=1: as before)
+            static const bool pevict = [] { const char* e = std::getenv("Q4E_PARK_PROMPT_EVICT"); return e && std::string(e) == "1"; }();
+            if (o < 0 && ((!at_ckpt && !soft) || pevict)) o = pick(false);
             if (o < 0) break;
             std::fprintf(stderr, "q4e: parked conversation of %zu tokens thrown out (%s)\n", park[(size_t) o].toks.size(),
                          family(park[(size_t) o]) ? "an older form of the one parked now" : "the oldest");
@@ -4783,6 +4789,8 @@ class Served : public ServeEngine {
         // (11 Dec: one that shares the prompt but has no checkpoint there keeps nothing; it beat the parked prompt, which then
         // was read again whole). The prompt's last token is always read, so a slot or a parked conversation is of use only up to
         // n - 1 tokens
+        // (17 Dec) the prompt goes on from 90 % or more of slot 0's conversation: its tail is a dead branch, parked softly
+        const bool soft = (long) own * 10 >= (long) en.hist.size() * 9;
         const int upto = std::min(own, n - 1);
         const int keep = upto >= (int) en.hist.size() ? (int) en.hist.size() : en.best_ckpt(upto);
         int best = -1, bl = keep;
@@ -4796,18 +4804,18 @@ class Served : public ServeEngine {
         int pi = en.park_find(ids, n - 1, plen);
         bool from_park = pi >= 0 && plen > (best >= 0 ? bl : keep + 64);
         if (best < 0 && !from_park) {
-            if (own < (int) en.hist.size()) en.park_slot(0);   // the read keeps only the shared start of slot 0's conversation
+            if (own < (int) en.hist.size()) en.park_slot(0, false, soft);   // the read keeps only the shared start of slot 0's conversation
             return;
         }
         bool swapped = false;
         if (own < (int) en.hist.size()) {
             // (17 Dec) when parking slot 0's conversation first would throw out another one, the parked one comes in in its place
-            if (from_park) swapped = en.park_swap(pi);
+            if (from_park && !soft) swapped = en.park_swap(pi);
             // parking slot 0 can throw parked conversations out and moves the others' indices: the one found is the last to go, and
             // is looked up again (6 Dec: the index from before the parking went to unpark)
             if (!swapped) {
                 if (from_park) en.park_touch(pi);
-                en.park_slot(0);
+                en.park_slot(0, false, soft);
                 if (from_park) {
                     pi = en.park_find(ids, n - 1, plen);
                     from_park = pi >= 0 && plen > (best >= 0 ? bl : keep + 64);
