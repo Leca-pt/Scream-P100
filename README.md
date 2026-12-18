@@ -1,5 +1,108 @@
 <div align="center">
 
+# 😱 Scream P100 · KV8 + equal slots (fork)
+
+**A fork of [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) with two changes to the `q4e` engine:
+an 8-bit K/V cache and four equal 128K conversation slots. This is the `slots` branch, the one running on my home server.**
+
+</div>
+
+> All the credit for the engine goes to [Megla123](https://github.com/Megla123) and the upstream project. This fork only adds
+> the two changes below, on top of upstream commit [`64a73ef`](https://github.com/Megla123/Scream-P100/commit/64a73ef).
+> Upstream has moved on since then (e.g. `Q4E_PF_QSA2` and `Q4E_READ_POWER`, 16-17 Dec 2026), so this is kept as a fork
+> rather than a pull request. Upstream's own README follows further down.
+
+## 🔀 Branches
+
+| Branch | What it is | Status |
+|---|---|---|
+| **`slots`** (default) | `kv8-next` + equal slots | ✅ in production |
+| `kv8-next` | upstream `64a73ef` + KV8 | base of the other two |
+| `kv4v` | `kv8-next` + K as q8_0 and V as q4_0 | 🧪 experimental, answers change |
+| `main` | upstream, untouched | |
+
+```
+upstream 64a73ef ── kv8-next ─┬── slots   ← production
+                              └── kv4v    (experimental)
+```
+
+## 🔧 The two changes
+
+**1. KV8: the K/V cache as q8_0** (build option `KV8=1`)
+
+The conversation memory (K/V cache) is stored as q8_0, the same format as llama.cpp's `-ctk q8_0 -ctv q8_0`: blocks of 32
+values as int8 with one f16 scale. A row takes 272 bytes instead of 512, so about half the memory, both on the cards and in
+host RAM. In our tests the answers were the same as with f16 (8/8 short prompts, needle tests 6/6 at 30K, 60K and 100K).
+
+**2. Equal slots: `Q4E_SLOT_TIER=1`** (run-time switch, build with `SLOTS=1`)
+
+Upstream q4e has one big conversation slot (slot 0: all positions in host RAM, a cache of them on the cards) and small extra
+slots that live entirely on the cards. With `Q4E_SLOT_TIER=1` every slot works like slot 0: all of its positions in host RAM,
+and the card memory that was left for K/V is split evenly between the slots as their caches. `Q4E_SLOT_CTX` then sets the size
+of every slot.
+
+```
+           upstream                                  this fork (Q4E_SLOT_TIER=1)
+ slot 0  [ 256K: RAM + card cache       ]   slot 0  [ 128K: RAM + card cache ]
+ slot 1  [ 32K on the cards ]               slot 1  [ 128K: RAM + card cache ]
+ slot 2  [ 32K on the cards ]               slot 2  [ 128K: RAM + card cache ]
+ slot 3  [ 32K on the cards ]               slot 3  [ 128K: RAM + card cache ]
+```
+
+Four agents (opencode subagents, for example) can now each work with a long context in parallel, instead of the long ones
+waiting for slot 0. Without the variable the engine runs exactly as upstream.
+
+## 📊 Measured on my setup
+
+2× Tesla P100 16 GB, X99 board, Xeon E5-2673 v3, 32 GB DDR3, Proxmox (the engine in an LXC). Qwen4-35B-A3B UD-Q4_K_XL,
+cards at 165 W.
+
+| | Before (KV8, 256K + 3 × 32K) | Now (KV8, 4 × 128K equal slots) |
+|---|---:|---:|
+| Fresh writing | 149.5 tok/s | 151.8 tok/s |
+| Code edits (Python / Markdown) | 318.7 / 337.3 tok/s | 313.5 / 331.3 tok/s |
+| Reading a long prompt (36K) | 1,818.7 tok/s | 1,805.7 tok/s |
+| Writing right after that read | 136.5 tok/s | 138.1 tok/s |
+| 4 long prompts (~40K) at once | one at a time, 105.5 s | in parallel, 108.2 s |
+| 4 × ~58K conversations | 3 of 4 do not fit beside slot 0 | all 4 at once, answers bit-for-bit the same as alone |
+| Needle tests at 30K / 60K / 100K | 6/6 | 6/6 |
+
+The startup log shows the split: `Q4E_SLOT_TIER: 4 slots of 131072 positions, each a cache of 43328`.
+
+## 🚀 Build and run
+
+```bash
+git clone -b slots https://github.com/Leca-pt/Scream-P100.git
+cd Scream-P100
+KV8=1 SLOTS=1 bash engine-q4e/build.sh      # -> engine-q4e/build-slots/q4e (6-10 minutes)
+```
+
+The run config is [`profile/qwen4-35b-q4e-kv8-slots-4x128k.template.json`](profile/qwen4-35b-q4e-kv8-slots-4x128k.template.json):
+upstream's q4e four-chat template with the build-slots engine, `--max-context 131072`, and this `env`:
+
+| Variable | Value | Why |
+|---|---|---|
+| `Q4E_SLOT_TIER` | `1` | every slot in two tiers, the cards split evenly |
+| `Q4E_SLOT_CTX` | `131072` | the size of every slot (= `--max-context`) |
+| `Q4E_KV_KEEP_TIER_MIB` | `1500` | card memory kept free for the prompt reader and graphs, which come after the K/V |
+| `Q4E_KV_MIN_CACHE` | `20480` | as upstream |
+| `Q4E_PARK_MIB` | `2000` | pool for parked conversations a card; raise it with more RAM |
+| `Q4E_PF_HCSPLIT`, `Q4E_PF_TSKIP`, `Q4E_PF_GDNSIDE`, `Q4E_SELR` | as upstream | |
+
+Fill it in with upstream's `profile/fill_profile.py` (`--template` with the file above), as in upstream's Quick start below.
+
+**RAM.** Each slot keeps its 128K positions in host RAM. With 32 GB in total the LXC runs with 28 GB. With 64 GB you can
+raise `Q4E_PARK_MIB` (so more conversations stay parked instead of being read again) or go to 4 × 256K
+(`--max-context` and `Q4E_SLOT_CTX` at `262144`).
+
+## 📜 License
+
+MIT, as upstream (see [LICENSE](LICENSE)).
+
+---
+
+<div align="center">
+
 # 😱 Scream P100
 
 **Big MoE models on two retired Tesla P100s. Loud fans, fast tokens.**
