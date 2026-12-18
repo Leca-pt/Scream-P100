@@ -520,8 +520,8 @@ __global__ void k_attn_prep(float* __restrict__ qkv, const float* __restrict__ q
         r = i < 32 ? t[i] * cs - t[i + 32] * sn : t[i - 32] * sn + t[i] * cs;
     }
     if (isk) {
-        K[(size_t) pos * 256 + i] = __float2half_rn(r);
-        V[(size_t) pos * 256 + i] = __float2half_rn(qkv[8 * 512 + 256 + i]);
+        kvstore_warp(K + (size_t) pos * KVS, nullptr, i, r);
+        kvstore_warp(V + (size_t) pos * KVS, nullptr, i, qkv[8 * 512 + 256 + i]);
     } else {
         h[i] = r;
     }
@@ -538,10 +538,10 @@ __global__ void k_attn_dec2(const float* __restrict__ qkv, const __half* __restr
     __syncthreads();
     float mx = -INFINITY;
     for (int p = t; p < n; p += blockDim.x) {
-        const __half* kp = K + (size_t) p * 256;
+        const __half* kp = K + (size_t) p * KVS;
         float a = 0.f;
         for (int i = 0; i < 64; ++i) {
-            const float4 kk = ldh4(kp + 4 * i);
+            const float4 kk = ldkv4(kp, 4 * i);
             a += qs[4 * i] * kk.x + qs[4 * i + 1] * kk.y + qs[4 * i + 2] * kk.z + qs[4 * i + 3] * kk.w;
         }
         a *= scale;
@@ -563,7 +563,7 @@ __global__ void k_attn_dec2(const float* __restrict__ qkv, const __half* __restr
     sum = block_sum(sum);
     __syncthreads();
     float acc = 0.f;
-    for (int p = 0; p < n; ++p) acc += s[p] * __half2float(V[(size_t) p * 256 + t]);
+    for (int p = 0; p < n; ++p) acc += s[p] * ldkv1(V + (size_t) p * KVS, t);
     out[h * 256 + t] = acc / sum * sigm(qh[256 + t]);
 }
 

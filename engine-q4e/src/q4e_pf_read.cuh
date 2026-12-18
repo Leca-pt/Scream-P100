@@ -341,11 +341,11 @@ struct Chunk {
     static void stage_rows(Stage& sg, const Layer& L, int s, int r0, int r1, cudaStream_t st) {
         r1 = std::min(r1, (s + 1) * QSA_SEG);
         if (r1 <= r0) return;
-        const size_t off = (size_t) (r0 - s * QSA_SEG) * 256;
+        const size_t off = (size_t) (r0 - s * QSA_SEG) * KVS;
         CK(cudaEventRecord(sg.freed, st));
         CK(cudaStreamWaitEvent(sg.cs, sg.freed, 0));
-        CK(cudaMemcpyAsync(sg.K[s & 1] + off, L.kt.Kh + (size_t) r0 * 256, (size_t) (r1 - r0) * 512, cudaMemcpyHostToDevice, sg.cs));
-        CK(cudaMemcpyAsync(sg.V[s & 1] + off, L.kt.Vh + (size_t) r0 * 256, (size_t) (r1 - r0) * 512, cudaMemcpyHostToDevice, sg.cs));
+        CK(cudaMemcpyAsync(sg.K[s & 1] + off, L.kt.Kh + (size_t) r0 * KVS, (size_t) (r1 - r0) * KVS * 2, cudaMemcpyHostToDevice, sg.cs));
+        CK(cudaMemcpyAsync(sg.V[s & 1] + off, L.kt.Vh + (size_t) r0 * KVS, (size_t) (r1 - r0) * KVS * 2, cudaMemcpyHostToDevice, sg.cs));
         CK(cudaEventRecord(sg.ready[s & 1], sg.cs));
     }
     // QSA's attention of nb halves of one card (one stream) after their attn_pre: with two tiers each segment is staged once for all
@@ -584,8 +584,8 @@ struct Reader {
             if (en.kv_tier) {   // two tiers: the attention's segments staged from host memory (2 x 64 MB)
                 Stage& sg = stage[c];
                 for (int i = 0; i < 2; ++i) {
-                    sg.K[i] = halloc((size_t) QSA_SEG * 256);
-                    sg.V[i] = halloc((size_t) QSA_SEG * 256);
+                    sg.K[i] = halloc((size_t) QSA_SEG * KVS);
+                    sg.V[i] = halloc((size_t) QSA_SEG * KVS);
                     CK(cudaEventCreateWithFlags(&sg.ready[i], cudaEventDisableTiming));
                 }
                 CK(cudaEventCreateWithFlags(&sg.freed, cudaEventDisableTiming));

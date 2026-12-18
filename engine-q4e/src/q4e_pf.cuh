@@ -1086,7 +1086,7 @@ __global__ void __launch_bounds__(256) k_pf_attn(const float* __restrict__ qkv, 
             __syncthreads();
             for (int e = tid; e < 32 * 16; e += 256) {
                 const int r = e >> 4, c4 = e & 15;
-                *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? ldh4m(kv_at(K, kt.Kh, kt.bt, k0 + r) + dc + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? ldkv4<true>(kv_at(K, kt.Kh, kt.bt, k0 + r), dc + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
             }
             __syncthreads();
             const float* qrow = qs + qr * 260 + dc;
@@ -1132,7 +1132,7 @@ __global__ void __launch_bounds__(256) k_pf_attn(const float* __restrict__ qkv, 
             __syncthreads();
             for (int e = tid; e < 32 * 16; e += 256) {
                 const int r = e >> 4, c4 = e & 15;
-                *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? ldh4m(kv_at(V, kt.Vh, kt.bt, k0 + r) + 64 * c + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? ldkv4<true>(kv_at(V, kt.Vh, kt.bt, k0 + r), 64 * c + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
             }
             __syncthreads();
             const int kmax = min(32, nk - k0);
@@ -1416,15 +1416,18 @@ __global__ void __launch_bounds__(256) k_seg_gather(const __half* __restrict__ K
     const int n = cnt[0], lane = threadIdx.x & 31;
     for (int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n; i += (gridDim.x * blockDim.x) >> 5) {
         const size_t b = list[i];
-        const uint4* kh = (const uint4*) (Kh + b * 4 * 256);
-        const uint4* vh = (const uint4*) (Vh + b * 4 * 256);
-        uint4 a[4], c[4];
+        const uint4* kh = (const uint4*) (Kh + b * 4 * KVS);
+        const uint4* vh = (const uint4*) (Vh + b * 4 * KVS);
+        constexpr int N16 = KVS / 2, NU = (N16 + 31) / 32;   // a block's 4 rows in 16-byte loads
+        uint4 a[NU], c[NU];
 #pragma unroll
-        for (int u = 0; u < 4; ++u) a[u] = kh[lane + 32 * u], c[u] = vh[lane + 32 * u];
-        uint4* kd = (uint4*) (Ks + (size_t) i * 4 * 256);
-        uint4* vd = (uint4*) (Vs + (size_t) i * 4 * 256);
+        for (int u = 0; u < NU; ++u)
+            if (lane + 32 * u < N16) a[u] = kh[lane + 32 * u], c[u] = vh[lane + 32 * u];
+        uint4* kd = (uint4*) (Ks + (size_t) i * 4 * KVS);
+        uint4* vd = (uint4*) (Vs + (size_t) i * 4 * KVS);
 #pragma unroll
-        for (int u = 0; u < 4; ++u) kd[lane + 32 * u] = a[u], vd[lane + 32 * u] = c[u];
+        for (int u = 0; u < NU; ++u)
+            if (lane + 32 * u < N16) kd[lane + 32 * u] = a[u], vd[lane + 32 * u] = c[u];
     }
 }
 // VH (5 Dec): the V tile staged as f16 (its values are f16 already: the same products) in the partial scores' place, 25 KB of
@@ -1475,14 +1478,14 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsa(const float* __restr
         float4 kr[8], vr[8];
         Q4E_ASSERT(!Ks || (pos >= s * QSA_SEG && pos < (s + 1) * QSA_SEG), "q4e chk: k_pf_qsa token %d entry %d of %d position %d segment %d\n",
                    t, j0 + lane, n, pos, s);
-        const __half* kp = (Ks ? Ks + seg_row(smap, pos, s) * 256 : kv_at(K, kt.Kh, kt.bt, pos)) + 32 * w;
+        const __half* kp = Ks ? Ks + seg_row(smap, pos, s) * KVS : kv_at(K, kt.Kh, kt.bt, pos);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) kr[i] = ldh4m(kp + 4 * i);
+        for (int i = 0; i < 8; ++i) kr[i] = ldkv4<true>(kp, 32 * w + 4 * i);
 #pragma unroll
         for (int u = 0; u < 8; ++u) {   // the V tile, as k_w_attn3 loads it
             const int e = threadIdx.x + 256 * u, j = e >> 6, d4 = e & 63;
             const int p = j < jn ? plist[j0 + j] : s * QSA_SEG;
-            vr[u] = ldh4m((Vs ? Vs + seg_row(smap, p, s) * 256 : kv_at(V, kt.Vh, kt.bt, p)) + 4 * d4);
+            vr[u] = ldkv4<true>(Vs ? Vs + seg_row(smap, p, s) * KVS : kv_at(V, kt.Vh, kt.bt, p), 4 * d4);
         }
         float sp[8];
 #pragma unroll
@@ -1602,14 +1605,14 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
     int cj0 = 0, cjn = 0, cs = 0, nj0 = 0, njn = 0, ns = 0;
     auto fetch = [&](int j0, int jn, int sg, uint2* kr, uint2* vr) {
         const int pos = lane < jn ? plist[j0 + lane] : sg * QSA_SEG;
-        const __half* kp = (Ks ? Ks + seg_row(smap, pos, sg) * 256 : kv_at(K, kt.Kh, kt.bt, pos)) + 32 * w;
+        const __half* kp = Ks ? Ks + seg_row(smap, pos, sg) * KVS : kv_at(K, kt.Kh, kt.bt, pos);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) kr[i] = *(const uint2*) (kp + 4 * i);
+        for (int i = 0; i < 8; ++i) kr[i] = kvraw<true>(kp, 32 * w + 4 * i);
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int e = threadIdx.x + 256 * u, j = e >> 6, d4 = e & 63;
             const int p = j < jn ? plist[j0 + j] : sg * QSA_SEG;
-            vr[u] = *(const uint2*) ((Vs ? Vs + seg_row(smap, p, sg) * 256 : kv_at(V, kt.Vh, kt.bt, p)) + 4 * d4);
+            vr[u] = kvraw<true>(Vs ? Vs + seg_row(smap, p, sg) * KVS : kv_at(V, kt.Vh, kt.bt, p), 4 * d4);
         }
     };
     bool have = settle();

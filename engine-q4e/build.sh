@@ -5,6 +5,8 @@
 #   bash engine-q4e/build.sh                          # nvcc from PATH, host compiler g++-13 if present
 #   CUDA=/usr/local/cuda-12.4 bash engine-q4e/build.sh
 #   BENCH=1 bash engine-q4e/build.sh                  # also the chunked-read bench (build/pf_bench)
+#   KV8=1 bash engine-q4e/build.sh                    # K/V cache as q8_0 (blocks of 32 with an f16 scale, as llama.cpp's
+#                                                     # -ctk/-ctv q8_0): 272 bytes a row instead of 512, in build-kv8/q4e
 #
 # Output: engine-q4e/build/q4e. src/q4e.cu is one large translation unit (every window size has its own kernels and graphs):
 # it compiles in 6-10 minutes on one core and takes ~3 GB of RAM. Never build beside a loaded engine on a machine that is short
@@ -19,10 +21,15 @@ pick_toolchain
 say "nvcc $CUDA_VER ($NVCC), host compiler $("$HOSTCXX" -dumpfullversion 2>/dev/null || echo '?') ($HOSTCXX)"
 
 B=$HERE/build
-mkdir -p "$B"
 # ARCH=sm_61: Titan Xp and other GP102 cards (Q4E_TITAN: docs/Q4E.md, "Titan Xp"); Q4E_NVFLAGS: more nvcc flags
 TITAN=(); [ "${ARCH:-sm_60}" = sm_61 ] && TITAN=(-DQ4E_TITAN)
 NV=("$NVCC" -O3 -std=c++17 -arch=${ARCH:-sm_60} -ccbin "$HOSTCXX" -diag-suppress 177 "${TITAN[@]}" ${Q4E_NVFLAGS:-})
+if [ "${KV8:-0}" = 1 ]; then
+  B=$HERE/build-kv8
+  NV+=(-DQ4E_KV8)
+  say "K/V cache as q8_0 (Q4E_KV8)"
+fi
+mkdir -p "$B"
 # the host files beside the long CUDA compile
 "${NV[@]}" -c -o "$B/gguf_min.o" "$HERE/src/gguf_min.cpp" &
 P1=$!

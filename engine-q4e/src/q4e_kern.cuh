@@ -141,6 +141,59 @@ __device__ __forceinline__ float4 h4f(uint2 u) {
     return make_float4(a.x, a.y, b.x, b.y);
 }
 __device__ __forceinline__ float4 ldh4(const __half* p) { return h4f(__ldg((const uint2*) p)); }
+// K/V rows (Q4E_KV8, build option): a position's row of one head is KVS halves. f16 (default): its 256 values. Q4E_KV8: 256 signed
+// bytes (q8_0 as llama.cpp's cache: blocks of 32, value = q * d) then the 8 blocks' scales d as f16 (272 bytes, 16-byte aligned).
+// The rows are only touched through these helpers (values) or copied whole (KVS halves a row)
+#ifdef Q4E_KV8
+constexpr int KVS = 136;
+#else
+constexpr int KVS = 256;
+#endif
+// values c .. c + 3 of a row (c a multiple of 4) as 4 f16 in a uint2; M: mapped host memory (plain loads)
+template <bool M = false>
+__device__ __forceinline__ uint2 kvraw(const __half* row, int c) {
+#ifdef Q4E_KV8
+    const char4 q = M ? *(const char4*) ((const char*) row + c) : __ldg((const char4*) ((const char*) row + c));
+    const unsigned short sb = M ? ((const unsigned short*) row)[128 + (c >> 5)] : __ldg((const unsigned short*) row + 128 + (c >> 5));
+    const float d = __half2float(__ushort_as_half(sb));
+    const __half2 a = __floats2half2_rn((float) q.x * d, (float) q.y * d), b = __floats2half2_rn((float) q.z * d, (float) q.w * d);
+    return make_uint2(*(const unsigned*) &a, *(const unsigned*) &b);
+#else
+    return M ? *(const uint2*) (row + c) : __ldg((const uint2*) (row + c));
+#endif
+}
+template <bool M = false>
+__device__ __forceinline__ float4 ldkv4(const __half* row, int c) { return h4f(kvraw<M>(row, c)); }
+// value c of a row
+__device__ __forceinline__ float ldkv1(const __half* row, int c) {
+#ifdef Q4E_KV8
+    return (float) ((const signed char*) row)[c] * __half2float(row[128 + (c >> 5)]);
+#else
+    return __half2float(row[c]);
+#endif
+}
+// value c of a row written by a whole warp (c = 32 w + lane: lane's value of block w): f16, or q8_0 with the block's scale. r1, r2:
+// up to two rows that get the same bytes (nullptr: none)
+__device__ __forceinline__ void kvstore_warp(__half* r1, __half* r2, int c, float v) {
+#ifdef Q4E_KV8
+    float a = fabsf(v);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const __half dh = __float2half_rn(a / 127.f);
+    const float d = __half2float(dh);
+    const signed char q = d > 0.f ? (signed char) max(-127, min(127, __float2int_rn(v / d))) : (signed char) 0;
+    if (r1) ((signed char*) r1)[c] = q;
+    if (r2) ((signed char*) r2)[c] = q;
+    if ((c & 31) == 0) {
+        if (r1) r1[128 + (c >> 5)] = dh;
+        if (r2) r2[128 + (c >> 5)] = dh;
+    }
+#else
+    const __half h = __float2half_rn(v);
+    if (r1) r1[c] = h;
+    if (r2) r2[c] = h;
+#endif
+}
 // the dot of 4 signed bytes with y0..y3, in the order the kernels wrote it before
 __device__ __forceinline__ float dot_s8x4(uint32_t w, float y0, float y1, float y2, float y3) {
     const float4 f = s8x4(w);
