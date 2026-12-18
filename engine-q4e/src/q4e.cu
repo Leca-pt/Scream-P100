@@ -1780,7 +1780,7 @@ struct Engine {
         int na = 0, ni = 0;
         for (Layer* L : layers_with_attn(k[0])) na += 1, ni += L->idx_k.d != nullptr;
         const size_t pool0 = (size_t) (MAXPOS / 4) * IDX_D * 2 * ni;
-        const size_t per = (size_t) 2 * KVS * 2 * na;   // K and V rows (KVS halves: f16, or q8_0 with Q4E_KV8)
+        const size_t per = (size_t) (KVS + KVSV) * 2 * na; // K and V rows (KVS / KVSV halves: f16, q8_0, V q4_0 with Q4E_KV4V)
         // the extra slots' room (Engine::slot_bytes, with 48 MB for the recurrent states); fewer slots when the cache would be smaller
         // than Q4E_KV_MIN_CACHE positions (65536) with them
         auto slot_b = [&](int c) { return (size_t) c * per + (size_t) (c / 4) * IDX_D * 2 * ni + (48u << 20); };
@@ -1818,7 +1818,7 @@ struct Engine {
             if (kv_tier) CK(cudaMalloc(&kc.kv_idn, 4));
             for (Layer* L : layers_with_attn(kc)) {
                 L->Kc = halloc((size_t) kv_cache * KVS);
-                L->Vc = halloc((size_t) kv_cache * KVS);
+                L->Vc = halloc((size_t) kv_cache * KVSV);
                 if (L->idx_k.d) {
                     L->Kraw = hmapped((size_t) MAXPOS * IDX_D);
                     L->Kpool = halloc((size_t) (MAXPOS / 4) * IDX_D);
@@ -1826,7 +1826,7 @@ struct Engine {
                 if (!kv_tier) continue;
                 KvTier& t = L->kt;
                 t.Kh = hmapped((size_t) MAXPOS * KVS);
-                t.Vh = hmapped((size_t) MAXPOS * KVS);
+                t.Vh = hmapped((size_t) MAXPOS * KVSV);
                 t.cb = kv_cache / 4;
                 t.idn = kc.kv_idn;
                 CK(cudaMalloc(&t.bt, (size_t) (MAXPOS / 4) * 4));
@@ -1855,7 +1855,7 @@ struct Engine {
             for (Layer* L : layers_with_attn(kc)) {
                 if (npos > 0) {
                     CK(cudaMemcpyAsync(L->Kc, L->kt.Kh, (size_t) npos * KVS * 2, cudaMemcpyHostToDevice, kc.st));
-                    CK(cudaMemcpyAsync(L->Vc, L->kt.Vh, (size_t) npos * KVS * 2, cudaMemcpyHostToDevice, kc.st));
+                    CK(cudaMemcpyAsync(L->Vc, L->kt.Vh, (size_t) npos * KVSV * 2, cudaMemcpyHostToDevice, kc.st));
                 }
                 k_kv_ident<<<256, 256, 0, kc.st>>>(L->kt, MAXPOS / 4);
             }
@@ -3270,13 +3270,13 @@ struct Engine {
     size_t slot_bytes(int ctx) const {
         size_t b = 0;
         for (const auto& L : k[0].L) {
-            if (L.Kc) b += (size_t) ctx * KVS;   // K and V rows: 4 bytes a pair of halves
+            if (L.Kc) b += (size_t) ctx * (KVS + KVSV) / 2; // K and V rows: 4 bytes a pair of halves
             if (L.Kraw) b += (size_t) (ctx / 4) * IDX_D / 2;   // the pooled keys f16 (the raw ones in host memory)
             if (L.S) b += (size_t) 16 * HS * HS;
             if (L.conv_st) b += (size_t) 3 * 4096;
             if (L.ple_hist) b += (size_t) 9 * D;
         }
-        if (k[0].mtp.Kc) b += (size_t) ctx * KVS + (size_t) (ctx / 4) * IDX_D / 2;   // the MTP layer's
+        if (k[0].mtp.Kc) b += (size_t) ctx * (KVS + KVSV) / 2 + (size_t) (ctx / 4) * IDX_D / 2; // the MTP layer's
         return 4 * b;
     }
     // n slots, extra slot s with K/V for slot_ctx_of(ctxs, s) positions (slot 0: the Layer fields, the two tiers' when K/V has them;
@@ -3296,7 +3296,7 @@ struct Engine {
                 S.ctx = slot_ctx;
                 for (auto& L : kc.L) {
                     S.Kc.push_back(L.Kc ? (own ? L.Kc : halloc((size_t) slot_ctx * KVS)) : nullptr);
-                    S.Vc.push_back(L.Vc ? (own ? L.Vc : halloc((size_t) slot_ctx * KVS)) : nullptr);
+                    S.Vc.push_back(L.Vc ? (own ? L.Vc : halloc((size_t) slot_ctx * KVSV)) : nullptr);
                     S.Kraw.push_back(L.Kraw ? (own ? L.Kraw : hmapped((size_t) slot_ctx * IDX_D)) : nullptr);
                     S.Kpool.push_back(L.Kpool ? (own ? L.Kpool : halloc((size_t) (slot_ctx / 4) * IDX_D)) : nullptr);
                     S.S.push_back(L.S ? (own ? L.S : dalloc((size_t) 16 * HS * HS)) : nullptr);
@@ -3305,7 +3305,7 @@ struct Engine {
                 }
                 if (kc.mtp.Kc) {
                     S.mKc = own ? kc.mtp.Kc : halloc((size_t) slot_ctx * KVS);
-                    S.mVc = own ? kc.mtp.Vc : halloc((size_t) slot_ctx * KVS);
+                    S.mVc = own ? kc.mtp.Vc : halloc((size_t) slot_ctx * KVSV);
                     if (kc.mtp.Kraw) S.mKraw = own ? kc.mtp.Kraw : hmapped((size_t) slot_ctx * IDX_D);
                     if (kc.mtp.Kpool) S.mKpool = own ? kc.mtp.Kpool : halloc((size_t) (slot_ctx / 4) * IDX_D);
                 }
@@ -3369,11 +3369,11 @@ struct Engine {
             // else its cache is emptied (every block read from host memory until a window takes it)
             auto kv = [&](__half* dK, __half* dV, const KvTier& dt, const __half* sK, const __half* sV, const KvTier& st) {
                 cp(dt.bt ? dt.Kh : dK, st.bt ? st.Kh : sK, (size_t) npos * KVS);
-                cp(dt.bt ? dt.Vh : dV, st.bt ? st.Vh : sV, (size_t) npos * KVS);
+                cp(dt.bt ? dt.Vh : dV, st.bt ? st.Vh : sV, (size_t) npos * KVSV);
                 if (!dt.bt) return;
                 if (npos <= kv_cache) {
                     cp(dK, st.bt ? st.Kh : sK, (size_t) npos * KVS);
-                    cp(dV, st.bt ? st.Vh : sV, (size_t) npos * KVS);
+                    cp(dV, st.bt ? st.Vh : sV, (size_t) npos * KVSV);
                     k_kv_ident<<<256, 256, 0, kc.st>>>(dt, MAXPOS / 4);
                     return;
                 }
@@ -3459,7 +3459,7 @@ struct Engine {
         auto kv = [&](__half* K, __half* V, const KvTier& t) {
             if (!K) return;
             f((void*) (t.bt ? t.Kh : K), (size_t) npos * KVS * 2, false, t.bt != nullptr);
-            f((void*) (t.bt ? t.Vh : V), (size_t) npos * KVS * 2, false, t.bt != nullptr);
+            f((void*) (t.bt ? t.Vh : V), (size_t) npos * KVSV * 2, false, t.bt != nullptr);
         };
         for (size_t l = 0; l < kc.L.size(); ++l) {
             kv(S.Kc[l], S.Vc[l], s == 0 ? kc.L[l].kt : none);

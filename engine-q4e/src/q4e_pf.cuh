@@ -1132,7 +1132,7 @@ __global__ void __launch_bounds__(256) k_pf_attn(const float* __restrict__ qkv, 
             __syncthreads();
             for (int e = tid; e < 32 * 16; e += 256) {
                 const int r = e >> 4, c4 = e & 15;
-                *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? ldkv4<true>(kv_at(V, kt.Vh, kt.bt, k0 + r), 64 * c + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? ldv4<true>(kv_atv(V, kt.Vh, kt.bt, k0 + r), 64 * c + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
             }
             __syncthreads();
             const int kmax = min(32, nk - k0);
@@ -1417,17 +1417,24 @@ __global__ void __launch_bounds__(256) k_seg_gather(const __half* __restrict__ K
     for (int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n; i += (gridDim.x * blockDim.x) >> 5) {
         const size_t b = list[i];
         const uint4* kh = (const uint4*) (Kh + b * 4 * KVS);
-        const uint4* vh = (const uint4*) (Vh + b * 4 * KVS);
-        constexpr int N16 = KVS / 2, NU = (N16 + 31) / 32;   // a block's 4 rows in 16-byte loads
-        uint4 a[NU], c[NU];
-#pragma unroll
+        const uint4* vh = (const uint4*) (Vh + b * 4 * KVSV);
+        constexpr int N16 = KVS / 2, NU = (N16 + 31) / 32; // a block's 4 rows in 16-byte loads
+        constexpr int V16 = KVSV / 2, VU = (V16 + 31) / 32; // its 4 V rows
+        uint4 a[NU], c[VU];
+        #pragma unroll
         for (int u = 0; u < NU; ++u)
-            if (lane + 32 * u < N16) a[u] = kh[lane + 32 * u], c[u] = vh[lane + 32 * u];
+            if (lane + 32 * u < N16) a[u] = kh[lane + 32 * u];
+        #pragma unroll
+        for (int u = 0; u < VU; ++u)
+            if (lane + 32 * u < V16) c[u] = vh[lane + 32 * u];
         uint4* kd = (uint4*) (Ks + (size_t) i * 4 * KVS);
-        uint4* vd = (uint4*) (Vs + (size_t) i * 4 * KVS);
-#pragma unroll
+        uint4* vd = (uint4*) (Vs + (size_t) i * 4 * KVSV);
+        #pragma unroll
         for (int u = 0; u < NU; ++u)
-            if (lane + 32 * u < N16) kd[lane + 32 * u] = a[u], vd[lane + 32 * u] = c[u];
+            if (lane + 32 * u < N16) kd[lane + 32 * u] = a[u];
+        #pragma unroll
+        for (int u = 0; u < VU; ++u)
+            if (lane + 32 * u < V16) vd[lane + 32 * u] = c[u];
     }
 }
 // VH (5 Dec): the V tile staged as f16 (its values are f16 already: the same products) in the partial scores' place, 25 KB of
@@ -1485,7 +1492,7 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsa(const float* __restr
         for (int u = 0; u < 8; ++u) {   // the V tile, as k_w_attn3 loads it
             const int e = threadIdx.x + 256 * u, j = e >> 6, d4 = e & 63;
             const int p = j < jn ? plist[j0 + j] : s * QSA_SEG;
-            vr[u] = ldkv4<true>(Vs ? Vs + seg_row(smap, p, s) * KVS : kv_at(V, kt.Vh, kt.bt, p), 4 * d4);
+            vr[u] = ldv4<true>(Vs ? Vs + seg_row(smap, p, s) * KVSV : kv_atv(V, kt.Vh, kt.bt, p), 4 * d4);
         }
         float sp[8];
 #pragma unroll
@@ -1612,7 +1619,7 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
         for (int u = 0; u < 8; ++u) {
             const int e = threadIdx.x + 256 * u, j = e >> 6, d4 = e & 63;
             const int p = j < jn ? plist[j0 + j] : sg * QSA_SEG;
-            vr[u] = kvraw<true>(Vs ? Vs + seg_row(smap, p, sg) * KVS : kv_at(V, kt.Vh, kt.bt, p), 4 * d4);
+            vr[u] = vraw<true>(Vs ? Vs + seg_row(smap, p, sg) * KVSV : kv_atv(V, kt.Vh, kt.bt, p), 4 * d4);
         }
     };
     bool have = settle();

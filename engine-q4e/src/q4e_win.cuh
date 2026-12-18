@@ -3173,6 +3173,16 @@ __device__ __forceinline__ const __half* kv_at(const __half* c, const __half* h,
     Q4E_ASSERT(s >= -2 && s < (1 << 20), "q4e chk: kv_at position %d slot %d\n", p, s);
     return s >= 0 ? c + ((size_t) s * 4 + (p & 3)) * KVS : h + (size_t) p * KVS;
 }
+// V row of position p (V rows are KVSV halves)
+__device__ __forceinline__ const __half* kv_atv(const __half* c, const __half* h, const int* bt, int p) {
+#ifdef Q4E_KV4V
+    if (!bt) return c + (size_t) p * KVSV;
+    const int s = bt[p >> 2];
+    return s >= 0 ? c + ((size_t) s * 4 + (p & 3)) * KVSV : h + (size_t) p * KVSV;
+#else
+    return kv_at(c, h, bt, p);
+#endif
+}
 // 4 f16 values through a plain load (the row may be in mapped host memory)
 __device__ __forceinline__ float4 ldh4m(const __half* p) { return h4f(*(const uint2*) p); }
 // slot s of the cache for block b (its old block, if any, falls back to host memory); one thread. Slots of the blocks blo .. bhi
@@ -3264,10 +3274,15 @@ __global__ void k_kv_claim(__half* __restrict__ K, __half* __restrict__ V, KvTie
     if (nb[0] == b0 && 4 * b0 < pos0) {   // the first block begun before the window: its earlier rows
         const int s = sl[0];
         for (int p = 4 * b0; p < pos0; ++p)
-            for (int i = lane; i < KVS / 4; i += 32) {   // a row: KVS halves, 4 an 8-byte load
-                const size_t o = ((size_t) s * 4 + (p & 3)) * KVS + 4 * i, h = (size_t) p * KVS + 4 * i;
-                *(uint2*) (K + o) = *(const uint2*) (kt.Kh + h);
-                *(uint2*) (V + o) = *(const uint2*) (kt.Vh + h);
+            {
+                for (int i = lane; i < KVS / 4; i += 32) { // a row: KVS halves, 4 an 8-byte load
+                    const size_t o = ((size_t) s * 4 + (p & 3)) * KVS + 4 * i, h = (size_t) p * KVS + 4 * i;
+                    *(uint2*) (K + o) = *(const uint2*) (kt.Kh + h);
+                }
+                for (int i = lane; i < KVSV / 4; i += 32) { // a V row: KVSV halves
+                    const size_t o = ((size_t) s * 4 + (p & 3)) * KVSV + 4 * i, h = (size_t) p * KVSV + 4 * i;
+                    *(uint2*) (V + o) = *(const uint2*) (kt.Vh + h);
+                }
             }
     }
 }
@@ -3310,9 +3325,12 @@ __global__ void __launch_bounds__(1024) k_kv_fill(__half* __restrict__ K, __half
         const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
         for (int i = warp; i < n; i += 32) {
             const int b = miss[i], s = slot[i];
-            for (int e = lane; e < KVS; e += 32) {   // 4 positions x KVS / 4 groups of 4 halves
+            for (int e = lane; e < KVS; e += 32) { // 4 positions x KVS / 4 groups of 4 halves
                 const size_t o = (size_t) s * 4 * KVS + 4 * e, h = (size_t) b * 4 * KVS + 4 * e;
                 *(uint2*) (K + o) = *(const uint2*) (kt.Kh + h);
+            }
+            for (int e = lane; e < KVSV; e += 32) { // the V rows: 4 positions x KVSV / 4 groups
+                const size_t o = (size_t) s * 4 * KVSV + 4 * e, h = (size_t) b * 4 * KVSV + 4 * e;
                 *(uint2*) (V + o) = *(const uint2*) (kt.Vh + h);
             }
         }
@@ -3344,17 +3362,24 @@ __global__ void __launch_bounds__(256) k_kv_copy(__half* __restrict__ K, __half*
     for (int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n; i += (gridDim.x * blockDim.x) >> 5) {
         const int b = kt.fl[1 + i], s = kt.fl[1 + KV_MISS + i];
         const uint4* kh = (const uint4*) (kt.Kh + (size_t) b * 4 * KVS);
-        const uint4* vh = (const uint4*) (kt.Vh + (size_t) b * 4 * KVS);
+        const uint4* vh = (const uint4*) (kt.Vh + (size_t) b * 4 * KVSV);
         uint4* kc = (uint4*) (K + (size_t) s * 4 * KVS);
-        uint4* vc = (uint4*) (V + (size_t) s * 4 * KVS);
-        constexpr int N16 = KVS / 2, NU = (N16 + 31) / 32;   // a block's 4 rows in 16-byte loads (f16: 128, q8: 68)
-        uint4 a[NU], c[NU];
-#pragma unroll
+        uint4* vc = (uint4*) (V + (size_t) s * 4 * KVSV);
+        constexpr int N16 = KVS / 2, NU = (N16 + 31) / 32; // a block's 4 rows in 16-byte loads (f16: 128, q8: 68)
+        constexpr int V16 = KVSV / 2, VU = (V16 + 31) / 32; // its 4 V rows (q4: 36)
+        uint4 a[NU], c[VU];
+        #pragma unroll
         for (int u = 0; u < NU; ++u)
-            if (lane + 32 * u < N16) a[u] = kh[lane + 32 * u], c[u] = vh[lane + 32 * u];
-#pragma unroll
+            if (lane + 32 * u < N16) a[u] = kh[lane + 32 * u];
+        #pragma unroll
+        for (int u = 0; u < VU; ++u)
+            if (lane + 32 * u < V16) c[u] = vh[lane + 32 * u];
+        #pragma unroll
         for (int u = 0; u < NU; ++u)
-            if (lane + 32 * u < N16) kc[lane + 32 * u] = a[u], vc[lane + 32 * u] = c[u];
+            if (lane + 32 * u < N16) kc[lane + 32 * u] = a[u];
+        #pragma unroll
+        for (int u = 0; u < VU; ++u)
+            if (lane + 32 * u < V16) vc[lane + 32 * u] = c[u];
         __threadfence();
         __syncwarp();
         if (lane == 0) kt.bt[b] = s;
@@ -3413,11 +3438,9 @@ __global__ void __launch_bounds__(256, KH ? 2 : 1) k_w_attn3(const float* __rest
                 const int r = j < jn ? rl[j0 + j] : 0;
                 if (j >= jn) kr[u] = vr[u] = make_float4(0.f, 0.f, 0.f, 0.f);
                 else if (r >= 0) {
-                    const size_t row = (size_t) r * KVS;
-                    kr[u] = ldkv4(K + row, 4 * d4), vr[u] = ldkv4(V + row, 4 * d4);
+                    kr[u] = ldkv4(K + (size_t) r * KVS, 4 * d4), vr[u] = ldv4(V + (size_t) r * KVSV, 4 * d4);
                 } else {
-                    const size_t row = (size_t) ~r * KVS;
-                    kr[u] = ldkv4<true>(kt.Kh + row, 4 * d4), vr[u] = ldkv4<true>(kt.Vh + row, 4 * d4);
+                    kr[u] = ldkv4<true>(kt.Kh + (size_t) ~r * KVS, 4 * d4), vr[u] = ldv4<true>(kt.Vh + (size_t) ~r * KVSV, 4 * d4);
                 }
                 continue;
             }
@@ -3428,11 +3451,11 @@ __global__ void __launch_bounds__(256, KH ? 2 : 1) k_w_attn3(const float* __rest
                     if (s >= 0) kt.ref[s] = 1;
                 }
                 kr[u] = j < jn ? ldkv4<true>(kv_at(K, kt.Kh, bt, p), 4 * d4) : make_float4(0.f, 0.f, 0.f, 0.f);
-                vr[u] = j < jn ? ldkv4<true>(kv_at(V, kt.Vh, bt, p), 4 * d4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                vr[u] = j < jn ? ldv4<true>(kv_atv(V, kt.Vh, bt, p), 4 * d4) : make_float4(0.f, 0.f, 0.f, 0.f);
             } else {
                 const size_t row = (size_t) p * KVS;
                 kr[u] = j < jn ? ldkv4(K + row, 4 * d4) : make_float4(0.f, 0.f, 0.f, 0.f);
-                vr[u] = j < jn ? ldkv4(V + row, 4 * d4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                vr[u] = j < jn ? ldv4(V + (size_t) p * KVSV, 4 * d4) : make_float4(0.f, 0.f, 0.f, 0.f);
             }
         }
         __syncthreads();
@@ -3542,11 +3565,9 @@ __global__ void __launch_bounds__(256, F ? 1 : 2) k_w_attn3p(const float* __rest
             if (rl) {
                 const int r = rl[j0 + j];
                 if (r >= 0) {
-                    const size_t row = (size_t) r * KVS;
-                    kr[u] = kvraw(K + row, 4 * d4), vr[u] = kvraw(V + row, 4 * d4);
+                    kr[u] = kvraw(K + (size_t) r * KVS, 4 * d4), vr[u] = vraw(V + (size_t) r * KVSV, 4 * d4);
                 } else {
-                    const size_t row = (size_t) ~r * KVS;
-                    kr[u] = kvraw<true>(kt.Kh + row, 4 * d4), vr[u] = kvraw<true>(kt.Vh + row, 4 * d4);
+                    kr[u] = kvraw<true>(kt.Kh + (size_t) ~r * KVS, 4 * d4), vr[u] = vraw<true>(kt.Vh + (size_t) ~r * KVSV, 4 * d4);
                 }
                 continue;
             }
@@ -3557,10 +3578,9 @@ __global__ void __launch_bounds__(256, F ? 1 : 2) k_w_attn3p(const float* __rest
                     if (s >= 0) kt.ref[s] = 1;
                 }
                 kr[u] = kvraw<true>(kv_at(K, kt.Kh, bt, p), 4 * d4);
-                vr[u] = kvraw<true>(kv_at(V, kt.Vh, bt, p), 4 * d4);
+                vr[u] = vraw<true>(kv_atv(V, kt.Vh, bt, p), 4 * d4);
             } else {
-                const size_t row = (size_t) p * KVS;
-                kr[u] = kvraw(K + row, 4 * d4), vr[u] = kvraw(V + row, 4 * d4);
+                kr[u] = kvraw(K + (size_t) p * KVS, 4 * d4), vr[u] = vraw(V + (size_t) p * KVSV, 4 * d4);
             }
         }
     };
@@ -3749,13 +3769,13 @@ __global__ void k_w_attn_prep(float* __restrict__ qkv, const float* __restrict__
         size_t o = (size_t) pos * KVS;
         __half *kh = nullptr, *vh = nullptr;
         if (kt.bt) {
-            kh = kt.Kh + o, vh = kt.Vh + o;
+            kh = kt.Kh + o, vh = kt.Vh + (size_t) pos * KVSV;
             Q4E_ASSERT(kt.bt[pos >> 2] >= 0 && kt.bt[pos >> 2] < kt.cb, "q4e chk: attn_prep position %d slot %d of %d\n", pos, kt.bt[pos >> 2],
                        kt.cb);
             o = ((size_t) kt.bt[pos >> 2] * 4 + (pos & 3)) * KVS;
         }
         kvstore_warp(K + o, kh, i, r);
-        kvstore_warp(V + o, vh, i, vv);
+        vstore_warp(V + o / KVS * KVSV, vh, i, vv);
     } else {
         h[i] = r;
     }
@@ -3799,7 +3819,7 @@ __global__ void k_w_attn(const float* __restrict__ qkv, const __half* __restrict
     sum = block_sum(sum);
     __syncthreads();
     float acc = 0.f;
-    for (int p = 0; p < n; ++p) acc += s[p] * ldkv1(V + (size_t) p * KVS, th);
+    for (int p = 0; p < n; ++p) acc += s[p] * ldv1(V + (size_t) p * KVSV, th);
     out[t * 2048 + h * 256 + th] = acc / sum * sigm(qh[256 + th]);
 }
 

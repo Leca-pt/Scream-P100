@@ -521,7 +521,7 @@ __global__ void k_attn_prep(float* __restrict__ qkv, const float* __restrict__ q
     }
     if (isk) {
         kvstore_warp(K + (size_t) pos * KVS, nullptr, i, r);
-        kvstore_warp(V + (size_t) pos * KVS, nullptr, i, qkv[8 * 512 + 256 + i]);
+        vstore_warp(V + (size_t) pos * KVSV, nullptr, i, qkv[8 * 512 + 256 + i]);
     } else {
         h[i] = r;
     }
@@ -563,7 +563,7 @@ __global__ void k_attn_dec2(const float* __restrict__ qkv, const __half* __restr
     sum = block_sum(sum);
     __syncthreads();
     float acc = 0.f;
-    for (int p = 0; p < n; ++p) acc += s[p] * ldkv1(V + (size_t) p * KVS, t);
+    for (int p = 0; p < n; ++p) acc += s[p] * ldv1(V + (size_t) p * KVSV, t);
     out[h * 256 + t] = acc / sum * sigm(qh[256 + t]);
 }
 

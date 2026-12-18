@@ -345,7 +345,7 @@ struct Chunk {
         CK(cudaEventRecord(sg.freed, st));
         CK(cudaStreamWaitEvent(sg.cs, sg.freed, 0));
         CK(cudaMemcpyAsync(sg.K[s & 1] + off, L.kt.Kh + (size_t) r0 * KVS, (size_t) (r1 - r0) * KVS * 2, cudaMemcpyHostToDevice, sg.cs));
-        CK(cudaMemcpyAsync(sg.V[s & 1] + off, L.kt.Vh + (size_t) r0 * KVS, (size_t) (r1 - r0) * KVS * 2, cudaMemcpyHostToDevice, sg.cs));
+        CK(cudaMemcpyAsync(sg.V[s & 1] + off / KVS * KVSV, L.kt.Vh + (size_t) r0 * KVSV, (size_t) (r1 - r0) * KVSV * 2, cudaMemcpyHostToDevice, sg.cs));
         CK(cudaEventRecord(sg.ready[s & 1], sg.cs));
     }
     // QSA's attention of nb halves of one card (one stream) after their attn_pre: with two tiers each segment is staged once for all
@@ -585,7 +585,7 @@ struct Reader {
                 Stage& sg = stage[c];
                 for (int i = 0; i < 2; ++i) {
                     sg.K[i] = halloc((size_t) QSA_SEG * KVS);
-                    sg.V[i] = halloc((size_t) QSA_SEG * KVS);
+                    sg.V[i] = halloc((size_t) QSA_SEG * KVSV);
                     CK(cudaEventCreateWithFlags(&sg.ready[i], cudaEventDisableTiming));
                 }
                 CK(cudaEventCreateWithFlags(&sg.freed, cudaEventDisableTiming));
