@@ -29,6 +29,10 @@ if [ "${KV8:-0}" = 1 ]; then
   NV+=(-DQ4E_KV8)
   say "K/V cache as q8_0 (Q4E_KV8)"
 fi
+if [ "${SLOTS:-0}" = 1 ]; then
+ B=$HERE/build-slots
+ say "build in build-slots (Q4E_SLOT_TIER available at run time)"
+fi
 mkdir -p "$B"
 # the host files beside the long CUDA compile
 "${NV[@]}" -c -o "$B/gguf_min.o" "$HERE/src/gguf_min.cpp" &

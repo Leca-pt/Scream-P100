@@ -1785,13 +1785,16 @@ struct MTab {
     int n;                 // entries
     int r0, p0;            // engine slot 0's rows (0: not in the window), its first position: its two tiers' kernels
     int slot[TMAX], o[TMAX], r[TMAX], b[TMAX], pos[TMAX];   // entry e: its slot, first row, rows, first snapshot row, first position
-    int re[TMAX];          // row t's entry
+    int re[TMAX]; // row t's entry
+    int ps[TMAX], rs[TMAX], os[TMAX]; // Q4E_SLOT_TIER: engine slot s's first position, rows (0: not in the window), first row
 };
 // a slot's state in a layer (slot 0's: the Layer's fields)
+struct KvTier;
 struct SPtr {
     float *S = nullptr, *conv = nullptr, *ple = nullptr;
     __half *Kc = nullptr, *Vc = nullptr, *Kraw = nullptr, *Kpool = nullptr;
-    const int* rtab = nullptr;   // the slot's rotary table while its conversation holds a picture (else null: a cell's position)
+    const int* rtab = nullptr; // the slot's rotary table while its conversation holds a picture (else null: a cell's position)
+    const KvTier* kt = nullptr; // Q4E_SLOT_TIER: an extra slot's two tiers in this layer (null: its K/V on the cards)
 };
 __device__ __forceinline__ int mt_pos(const MTab* mt, int t) {
     const int e = mt->re[t];
@@ -3276,7 +3279,8 @@ __global__ void k_kv_claim(__half* __restrict__ K, __half* __restrict__ V, KvTie
 // K and V. One block of 1024 after the window's attention
 constexpr int KV_MISS = 1024;
 __global__ void __launch_bounds__(1024) k_kv_fill(__half* __restrict__ K, __half* __restrict__ V, KvTier kt, const int* __restrict__ pl,
-                                                  const int* __restrict__ pln, int plstride, const int* __restrict__ pT, int maxmiss) {
+                                                  const int* __restrict__ pln, int plstride, const int* __restrict__ pT, int maxmiss,
+                                                  const int* __restrict__ pofs = nullptr) {
     __shared__ int miss[KV_MISS], slot[KV_MISS];
     __shared__ int nmiss;
     if (*(volatile int*) kt.idn) {   // the identity: every picked block is on the card
@@ -3285,8 +3289,8 @@ __global__ void __launch_bounds__(1024) k_kv_fill(__half* __restrict__ K, __half
     }
     if (threadIdx.x == 0) nmiss = 0;
     __syncthreads();
-    const int T = pT[0];
-    for (int t = 0; t < T; ++t) {
+    const int T = pT[0], t0 = pofs ? pofs[0] : 0;
+    for (int t = t0; t < t0 + T; ++t) {
         if (pln[t] <= 0) continue;
         for (int k = threadIdx.x; k < QSA_TOP; k += blockDim.x) {
             const int b = pl[(size_t) t * plstride + 4 * k] >> 2;
@@ -3324,7 +3328,7 @@ __global__ void __launch_bounds__(1024) k_kv_fill(__half* __restrict__ K, __half
     // kvrows: the lists' rows resolved once a window, with the clock's marks the attention would make. Where a block is after the
     // slots were taken is where the attention would find it: the same rows in the same order
     __syncthreads();
-    for (int t = 0; t < T; ++t) {
+    for (int t = t0; t < t0 + T; ++t) {
         const int nt = pln[t];
         if (nt <= 0) continue;
         const int* pt = pl + (size_t) t * plstride;
@@ -3379,7 +3383,7 @@ __global__ void __launch_bounds__(256, KH ? 2 : 1) k_w_attn3(const float* __rest
         const int e = mt->re[t], s = mt->slot[e];
         pos = mt->pos[e] + t - mt->o[e];
         K = sp[s].Kc, V = sp[s].Vc;
-        if (s != 0) kt = KvTier{};
+        if (s != 0) kt = sp[s].kt ? *sp[s].kt : KvTier{};
     } else {
         pos = ppos[0] + t;
     }
@@ -3512,7 +3516,7 @@ __global__ void __launch_bounds__(256, F ? 1 : 2) k_w_attn3p(const float* __rest
         const int e = mt->re[t], s = mt->slot[e];
         pos = mt->pos[e] + t - mt->o[e];
         K = sp[s].Kc, V = sp[s].Vc;
-        if (s != 0) kt = KvTier{};
+        if (s != 0) kt = sp[s].kt ? *sp[s].kt : KvTier{};
     } else {
         pos = ppos[0] + t;
     }
@@ -3720,7 +3724,7 @@ __global__ void k_w_attn_prep(float* __restrict__ qkv, const float* __restrict__
         const int e = mt->re[t], s = mt->slot[e];
         pos = mt->pos[e] + t - mt->o[e];
         K = sp[s].Kc, V = sp[s].Vc;
-        if (s != 0) kt = KvTier{};
+        if (s != 0) kt = sp[s].kt ? *sp[s].kt : KvTier{};
         rt = sp[s].rtab;
     } else {
         pos = ppos[0] + t;

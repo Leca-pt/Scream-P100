@@ -65,6 +65,12 @@ inline int ctx_round(long n) { return (int) std::max(4096L, (n + 255) / 256 * 25
 // extra slot s of slot_ctx_of(KV_SLOT_CTXS, s) positions (their K/V, pooled keys and recurrent states on the cards)
 inline int KV_SLOTS = 1;
 inline std::vector<int> KV_SLOT_CTXS{16384};
+// Q4E_SLOT_TIER=1 (16 Dec): every slot in two tiers (all its positions in host memory, a cache of blocks on the cards), the cards'
+// room for K/V split evenly between the slots
+inline bool slot_tier() {
+    static const bool v = [] { const char* e = std::getenv("Q4E_SLOT_TIER"); return e && e[0] == '1'; }();
+    return v;
+}
 // extra slot s's positions (s >= 1) from a list of sizes, one a slot from slot 1 on (the last for every slot past the list)
 inline int slot_ctx_of(const std::vector<int>& v, int s) {
     if (v.empty()) return 16384;
@@ -708,8 +714,11 @@ struct Card {
         std::vector<float*> S, conv, ple;
         __half *mKc = nullptr, *mVc = nullptr, *mKraw = nullptr, *mKpool = nullptr;   // the MTP layer's
         int ctx = 0;                    // its positions
-        SnapCopy* ctab = nullptr;       // k_commit's table for its states (the snapshots' rows from its base in the window)
+        SnapCopy* ctab = nullptr; // k_commit's table for its states (the snapshots' rows from its base in the window)
         int nctab = 0;
+        std::vector<KvTier> kt; // Q4E_SLOT_TIER: an extra slot's two tiers a layer (Kc / Vc: its cache), and the MTP layer's
+        KvTier mkt;
+        int* idn = nullptr;
     };
     std::vector<Slot> slots;
     int *d_one = nullptr, *d_zero = nullptr;
@@ -1797,12 +1806,20 @@ struct Engine {
             pool = pool0 + slots;
             cap = fr > keep + pool ? (long) ((fr - keep - pool) / per) : 0;
             if (cap < MAXPOS) cap = fr > kt + pool ? (long) ((fr - kt - pool) / per) : 0;
-            if (cap >= std::min<long>(minc, MAXPOS) || KV_SLOTS <= 1) break;
+            if (cap >= std::min<long>(minc, MAXPOS) || KV_SLOTS <= 1 || slot_tier()) break;
             --KV_SLOTS;
         }
         if (KV_SLOTS > 1 || cap < MAXPOS)
             std::fprintf(stderr, "q4e: K/V: %.2f GB free on the cards, %.2f GB pooled keys, %d slots (%.2f GB the extra ones beside slot 0), %.2f GB kept\n",
                          fr / 1e9, pool0 / 1e9, KV_SLOTS, slots / 1e9, (cap < MAXPOS ? kt : keep) / 1e9);
+        if (slot_tier() && KV_SLOTS > 1) {   // Q4E_SLOT_TIER: each slot's cache the same (slot 0's here, the extra ones' in setup_slots),
+                                             // beside each extra slot's pooled keys and recurrent states
+            const size_t fixed = kt + pool0 + (size_t) (KV_SLOTS - 1) * ((size_t) (MAXPOS / 4) * IDX_D * 2 * ni + (48u << 20));
+            cap = fr > fixed ? (long) ((fr - fixed) / per / (size_t) KV_SLOTS) : 0;
+            cap = std::min<long>(cap, MAXPOS);
+            std::fprintf(stderr, "q4e: Q4E_SLOT_TIER: %d slots of %d positions, each a cache of %ld on the cards (the rest in host memory)\n",
+                         KV_SLOTS, MAXPOS, cap / 4 * 4);
+        }
         if (const char* e = std::getenv("Q4E_KV_CACHE")) cap = std::min(cap, std::atol(e));
         cap = cap / 4 * 4;
         kv_tier = cap < MAXPOS;
@@ -2993,6 +3010,14 @@ struct Engine {
                 const SPtr* msp = s_multi ? kc.d_sp + (size_t) (Lover ? NL : il) * kc.nsl : nullptr;
                 if (!skip("attn") && s_multi) {
                     if (L.kt.bt) k_kv_claim<<<1, 32, 0, kc.st>>>(L.Kc, L.Vc, L.kt, &mt->p0, &mt->r0);
+                    if (slot_tier())
+                        for (int s = 1; s < kc.nsl; ++s) {   // Q4E_SLOT_TIER: each extra slot's rows' blocks get slots in its own cache
+                            const Card::Slot& S = kc.slots[(size_t) s];
+                            if (S.kt.empty()) continue;
+                            const KvTier& t = Lover ? S.mkt : S.kt[(size_t) il];
+                            if (t.bt)
+                                k_kv_claim<<<1, 32, 0, kc.st>>>(Lover ? S.mKc : S.Kc[(size_t) il], Lover ? S.mVc : S.Vc[(size_t) il], t, &mt->ps[s], &mt->rs[s]);
+                        }
                     k_w_attn_prep<true><<<dim3(9, s_T), 256, 0, kc.st>>>(kc.w_qkv, L.q_norm, L.k_norm, nullptr, nullptr, kc.d_pos, ROPE_BASE, EPS, kc.d_T, L.kt,
                                                                    mt, msp);
                 } else if (!skip("attn")) {
@@ -3009,9 +3034,22 @@ struct Engine {
                     int* pln = qsa ? kc.w_pln : nullptr;
                     // two tiers (slot 0's rows, the first r0): the selected blocks into the cache first, as one conversation's windows do
                     auto fill = [&] {
-                        if (!L.kt.bt || !qsa) return;
-                        k_kv_fill<<<1, 1024, 0, kc.st>>>(L.Kc, L.Vc, L.kt, pl, pln, QSA_PL, &mt->r0, kv_fill_max());
-                        if (L.kt.fl) k_kv_copy<<<32, 256, 0, kc.st>>>(L.Kc, L.Vc, L.kt);
+                        if (!qsa) return;
+                        if (L.kt.bt) {
+                            k_kv_fill<<<1, 1024, 0, kc.st>>>(L.Kc, L.Vc, L.kt, pl, pln, QSA_PL, &mt->r0, kv_fill_max());
+                            if (L.kt.fl) k_kv_copy<<<32, 256, 0, kc.st>>>(L.Kc, L.Vc, L.kt);
+                        }
+                        if (slot_tier())
+                            for (int s = 1; s < kc.nsl; ++s) {   // Q4E_SLOT_TIER: each extra slot's rows (from its first row) over its own cache
+                                const Card::Slot& S = kc.slots[(size_t) s];
+                                if (S.kt.empty()) continue;
+                                const KvTier& t = Lover ? S.mkt : S.kt[(size_t) il];
+                                __half* sK = Lover ? S.mKc : S.Kc[(size_t) il];
+                                __half* sV = Lover ? S.mVc : S.Vc[(size_t) il];
+                                if (!t.bt) continue;
+                                k_kv_fill<<<1, 1024, 0, kc.st>>>(sK, sV, t, pl, pln, QSA_PL, &mt->rs[s], kv_fill_max(), &mt->os[s]);
+                                if (t.fl) k_kv_copy<<<32, 256, 0, kc.st>>>(sK, sV, t);
+                            }
                     };
                     if (kv_first()) fill();
                     if (on("a3p") && att_kh())
@@ -3270,13 +3308,13 @@ struct Engine {
     size_t slot_bytes(int ctx) const {
         size_t b = 0;
         for (const auto& L : k[0].L) {
-            if (L.Kc) b += (size_t) ctx * KVS;   // K and V rows: 4 bytes a pair of halves
+            if (L.Kc) b += (size_t) (slot_tier() ? std::min(ctx, kv_cache) : ctx) * KVS; // K and V rows: 4 bytes a pair of halves
             if (L.Kraw) b += (size_t) (ctx / 4) * IDX_D / 2;   // the pooled keys f16 (the raw ones in host memory)
             if (L.S) b += (size_t) 16 * HS * HS;
             if (L.conv_st) b += (size_t) 3 * 4096;
             if (L.ple_hist) b += (size_t) 9 * D;
         }
-        if (k[0].mtp.Kc) b += (size_t) ctx * KVS + (size_t) (ctx / 4) * IDX_D / 2;   // the MTP layer's
+        if (k[0].mtp.Kc) b += (size_t) (slot_tier() ? std::min(ctx, kv_cache) : ctx) * KVS + (size_t) (ctx / 4) * IDX_D / 2; // the MTP layer's
         return 4 * b;
     }
     // n slots, extra slot s with K/V for slot_ctx_of(ctxs, s) positions (slot 0: the Layer fields, the two tiers' when K/V has them;
@@ -3295,8 +3333,8 @@ struct Engine {
                 const int slot_ctx = scap(s);
                 S.ctx = slot_ctx;
                 for (auto& L : kc.L) {
-                    S.Kc.push_back(L.Kc ? (own ? L.Kc : halloc((size_t) slot_ctx * KVS)) : nullptr);
-                    S.Vc.push_back(L.Vc ? (own ? L.Vc : halloc((size_t) slot_ctx * KVS)) : nullptr);
+                    S.Kc.push_back(L.Kc ? (own ? L.Kc : halloc((size_t) (slot_tier() ? kv_cache : slot_ctx) * KVS)) : nullptr);
+                    S.Vc.push_back(L.Vc ? (own ? L.Vc : halloc((size_t) (slot_tier() ? kv_cache : slot_ctx) * KVS)) : nullptr);
                     S.Kraw.push_back(L.Kraw ? (own ? L.Kraw : hmapped((size_t) slot_ctx * IDX_D)) : nullptr);
                     S.Kpool.push_back(L.Kpool ? (own ? L.Kpool : halloc((size_t) (slot_ctx / 4) * IDX_D)) : nullptr);
                     S.S.push_back(L.S ? (own ? L.S : dalloc((size_t) 16 * HS * HS)) : nullptr);
@@ -3304,10 +3342,30 @@ struct Engine {
                     S.ple.push_back(L.ple_hist ? (own ? L.ple_hist : dalloc((size_t) 9 * D)) : nullptr);
                 }
                 if (kc.mtp.Kc) {
-                    S.mKc = own ? kc.mtp.Kc : halloc((size_t) slot_ctx * KVS);
-                    S.mVc = own ? kc.mtp.Vc : halloc((size_t) slot_ctx * KVS);
+                    S.mKc = own ? kc.mtp.Kc : halloc((size_t) (slot_tier() ? kv_cache : slot_ctx) * KVS);
+                    S.mVc = own ? kc.mtp.Vc : halloc((size_t) (slot_tier() ? kv_cache : slot_ctx) * KVS);
                     if (kc.mtp.Kraw) S.mKraw = own ? kc.mtp.Kraw : hmapped((size_t) slot_ctx * IDX_D);
                     if (kc.mtp.Kpool) S.mKpool = own ? kc.mtp.Kpool : halloc((size_t) (slot_ctx / 4) * IDX_D);
+                }
+                if (!own && slot_tier()) {   // Q4E_SLOT_TIER: the slot's two tiers, as slot 0's (alloc_kv): every position in host memory
+                    CK(cudaMalloc(&S.idn, 4));
+                    auto mk = [&](const __half* Kc) {
+                        KvTier t;
+                        if (!Kc) return t;
+                        t.Kh = hmapped((size_t) slot_ctx * KVS);
+                        t.Vh = hmapped((size_t) slot_ctx * KVS);
+                        t.cb = kv_cache / 4;
+                        t.idn = S.idn;
+                        CK(cudaMalloc(&t.bt, (size_t) (slot_ctx / 4) * 4));
+                        CK(cudaMalloc(&t.own, (size_t) t.cb * 4));
+                        CK(cudaMalloc(&t.hand, 4));
+                        CK(cudaMalloc(&t.ref, (size_t) t.cb));
+                        CK(cudaMalloc(&t.fl, (size_t) (1 + 2 * KV_MISS) * 4));
+                        k_kv_ident<<<256, 256>>>(t, slot_ctx / 4);
+                        return t;
+                    };
+                    for (size_t l = 0; l < kc.L.size(); ++l) S.kt.push_back(mk(S.Kc[l]));
+                    S.mkt = mk(S.mKc);
                 }
                 if (own) {
                     S.ctab = kc.d_ctab, S.nctab = kc.n_ctab;
@@ -3330,6 +3388,19 @@ struct Engine {
                 for (int l = 0; l < NL; ++l)
                     tab[(size_t) l * nslot + s] = {S.S[l], S.conv[l], S.ple[l], S.Kc[l], S.Vc[l], S.Kraw[l], S.Kpool[l]};
                 tab[(size_t) NL * nslot + s] = {nullptr, nullptr, nullptr, S.mKc, S.mVc, S.mKraw, S.mKpool};
+            }
+            if (slot_tier()) {   // Q4E_SLOT_TIER: the extra slots' tiers in a table on the card, each SPtr pointing at its own
+                std::vector<KvTier> kv((size_t) (NL + 1) * nslot);
+                for (int s = 1; s < nslot; ++s) {
+                    const Card::Slot& S = kc.slots[(size_t) s];
+                    if (S.kt.empty()) continue;
+                    for (int l = 0; l < NL; ++l) kv[(size_t) l * nslot + s] = S.kt[(size_t) l];
+                    kv[(size_t) NL * nslot + s] = S.mkt;
+                }
+                const KvTier* d_kv = (const KvTier*) upload(kv.data(), kv.size() * sizeof(KvTier));
+                for (int s = 1; s < nslot; ++s)
+                    if (!kc.slots[(size_t) s].kt.empty())
+                        for (int l = 0; l <= NL; ++l) tab[(size_t) l * nslot + s].kt = d_kv + (size_t) l * nslot + s;
             }
             kc.d_sp = (SPtr*) upload(tab.data(), tab.size() * sizeof(SPtr));
             kc.h_sp = tab;   // (set_slot_images points a slot's rtab at its table)
@@ -3356,6 +3427,42 @@ struct Engine {
             std::fprintf(stderr, "q4e: %d conversation slots (the extra ones %s positions), %.2f GB left on card 1\n", nslot, sizes.c_str(), fr / 1e9);
         }
     }
+    // slot s's two tiers in layer l (SIZE_MAX: the MTP layer's): slot 0's, an extra slot's with Q4E_SLOT_TIER, else none
+    const KvTier& stier(const Card& kc, int s, size_t l) const {
+        static const KvTier none{};
+        if (s == 0) return l == SIZE_MAX ? kc.mtp.kt : kc.L[l].kt;
+        const Card::Slot& S = kc.slots[(size_t) s];
+        if (S.kt.empty()) return none;
+        return l == SIZE_MAX ? S.mkt : S.kt[l];
+    }
+    // Q4E_SLOT_TIER: extra slot s's cache again for a conversation of npos positions (its rows in host memory): the identity with the
+    // rows when they fit, else empty (every block read from host memory until a window takes it)
+    void slot_reident(int s, int npos) {
+        for (auto& kc : k) {
+            CK(cudaSetDevice(kc.dev));
+            const Card::Slot& S = kc.slots[(size_t) s];
+            if (S.kt.empty()) continue;
+            auto one = [&](__half* K, __half* V, const KvTier& t) {
+                if (!t.bt) return;
+                if (npos <= t.cb * 4) {
+                    if (npos > 0) {
+                        CK(cudaMemcpyAsync(K, t.Kh, (size_t) npos * KVS * 2, cudaMemcpyHostToDevice, kc.st));
+                        CK(cudaMemcpyAsync(V, t.Vh, (size_t) npos * KVS * 2, cudaMemcpyHostToDevice, kc.st));
+                    }
+                    k_kv_ident<<<256, 256, 0, kc.st>>>(t, scap(s) / 4);
+                    return;
+                }
+                CK(cudaMemsetAsync(t.bt, 0xFF, (size_t) (scap(s) / 4) * 4, kc.st));
+                CK(cudaMemsetAsync(t.own, 0xFF, (size_t) t.cb * 4, kc.st));
+                CK(cudaMemsetAsync(t.ref, 0, (size_t) t.cb, kc.st));
+                CK(cudaMemsetAsync(t.hand, 0, 4, kc.st));
+                CK(cudaMemsetAsync(t.idn, 0, 4, kc.st));
+            };
+            for (size_t l = 0; l < kc.L.size(); ++l) one(S.Kc[l], S.Vc[l], S.kt[l]);
+            one(S.mKc, S.mVc, S.mkt);
+        }
+        sync();
+    }
     // slot `from`'s state (its first npos positions) into slot `to` (npos within both), and its tokens
     void copy_slot(int from, int to, int npos) {
         for (auto& kc : k) {
@@ -3371,24 +3478,24 @@ struct Engine {
                 cp(dt.bt ? dt.Kh : dK, st.bt ? st.Kh : sK, (size_t) npos * KVS);
                 cp(dt.bt ? dt.Vh : dV, st.bt ? st.Vh : sV, (size_t) npos * KVS);
                 if (!dt.bt) return;
-                if (npos <= kv_cache) {
-                    cp(dK, st.bt ? st.Kh : sK, (size_t) npos * KVS);
+                if (npos <= dt.cb * 4) {
+                cp(dK, st.bt ? st.Kh : sK, (size_t) npos * KVS);
                     cp(dV, st.bt ? st.Vh : sV, (size_t) npos * KVS);
-                    k_kv_ident<<<256, 256, 0, kc.st>>>(dt, MAXPOS / 4);
+                    k_kv_ident<<<256, 256, 0, kc.st>>>(dt, scap(to) / 4);
                     return;
-                }
-                CK(cudaMemsetAsync(dt.bt, 0xFF, (size_t) (MAXPOS / 4) * 4, kc.st));
+                    }
+                    CK(cudaMemsetAsync(dt.bt, 0xFF, (size_t) (scap(to) / 4) * 4, kc.st));
                 CK(cudaMemsetAsync(dt.own, 0xFF, (size_t) dt.cb * 4, kc.st));
                 CK(cudaMemsetAsync(dt.ref, 0, (size_t) dt.cb, kc.st));
                 CK(cudaMemsetAsync(dt.hand, 0, 4, kc.st));
                 CK(cudaMemsetAsync(dt.idn, 0, 4, kc.st));
             };
             const KvTier none{};
-            kv(B.mKc, B.mVc, to == 0 ? kc.mtp.kt : none, A.mKc, A.mVc, from == 0 ? kc.mtp.kt : none);
+            kv(B.mKc, B.mVc, stier(kc, to, SIZE_MAX), A.mKc, A.mVc, stier(kc, from, SIZE_MAX));
             cp(B.mKraw, A.mKraw, (size_t) npos * IDX_D);
             cp(B.mKpool, A.mKpool, (size_t) (npos / 4) * IDX_D);
             for (size_t l = 0; l < A.Kc.size(); ++l) {
-                if (A.Kc[l]) kv(B.Kc[l], B.Vc[l], to == 0 ? kc.L[l].kt : none, A.Kc[l], A.Vc[l], from == 0 ? kc.L[l].kt : none);
+                if (A.Kc[l]) kv(B.Kc[l], B.Vc[l], stier(kc, to, l), A.Kc[l], A.Vc[l], stier(kc, from, l));
                 cp(B.Kraw[l], A.Kraw[l], (size_t) npos * IDX_D);
                 cp(B.Kpool[l], A.Kpool[l], (size_t) (npos / 4) * IDX_D);
                 cp(B.S[l], A.S[l], (size_t) 16 * HS * HS);
@@ -3462,14 +3569,14 @@ struct Engine {
             f((void*) (t.bt ? t.Vh : V), (size_t) npos * KVS * 2, false, t.bt != nullptr);
         };
         for (size_t l = 0; l < kc.L.size(); ++l) {
-            kv(S.Kc[l], S.Vc[l], s == 0 ? kc.L[l].kt : none);
+            kv(S.Kc[l], S.Vc[l], stier(kc, s, l));
             if (S.Kraw[l]) f((void*) S.Kraw[l], (size_t) npos * IDX_D * 2, false, true);
             if (S.Kpool[l]) f((void*) S.Kpool[l], (size_t) (npos / 4) * IDX_D * 2, false, false);
             if (S.S[l]) f((void*) S.S[l], (size_t) 16 * HS * HS * 4, true, false);
             if (S.conv[l]) f((void*) S.conv[l], (size_t) 3 * 4096 * 4, true, false);
             if (S.ple[l]) f((void*) S.ple[l], (size_t) 9 * D * 4, true, false);
         }
-        kv(S.mKc, S.mVc, s == 0 ? kc.mtp.kt : none);
+        kv(S.mKc, S.mVc, stier(kc, s, SIZE_MAX));
         if (S.mKraw) f((void*) S.mKraw, (size_t) npos * IDX_D * 2, false, true);
         if (S.mKpool) f((void*) S.mKpool, (size_t) (npos / 4) * IDX_D * 2, false, false);
     }
@@ -3630,6 +3737,7 @@ struct Engine {
         }
         // slot 0: the cache's blocks were of the conversation before; the identity again with the rows (6 Dec), or empty
         if (s == 0 && kv_tier && !kv_reident(npos)) kv_empty();
+        if (s != 0 && slot_tier()) slot_reident(s, npos);   // Q4E_SLOT_TIER: an extra slot's too
         sync();
         slot_hist(s) = p.toks;
         set_slot_images(s, p.geo);
@@ -3671,6 +3779,7 @@ struct Engine {
     int lay_tab(MTab& m, const std::vector<int>& lay, const int* pos) const {
         if ((int) lay.size() > nslot) throw std::runtime_error("q4e: a layout of more slots than there are");
         m.n = 0, m.r0 = 0, m.p0 = 0;
+        for (int s = 0; s < TMAX; ++s) m.ps[s] = 0, m.rs[s] = 0, m.os[s] = 0;
         int row = 0, b = 0;
         for (int s = 0; s < (int) lay.size(); ++s) {
             const int r = lay[(size_t) s];
@@ -3680,6 +3789,7 @@ struct Engine {
             m.slot[e] = s, m.o[e] = row, m.r[e] = r, m.b[e] = b, m.pos[e] = pos[s];
             for (int j = 0; j < r; ++j) m.re[row + j] = e;
             if (s == 0) m.r0 = r, m.p0 = pos[s];
+            m.ps[s] = pos[s], m.rs[s] = r, m.os[s] = row;
             row += r, b += r - 1;
         }
         return row;
