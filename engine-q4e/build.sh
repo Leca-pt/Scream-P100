@@ -39,15 +39,18 @@ mkdir -p "$B"
 P1=$!
 "${NV[@]}" -c -o "$B/q4e_serve.o" "$HERE/src/q4e_serve.cpp" &
 P2=$!
+"${NV[@]}" -c -o "$B/q4e_d2.o" "$HERE/src/q4e_d2.cu" &
+P3=$!
 say "compiling src/q4e.cu (6-10 minutes)"
 nice -n 5 "${NV[@]}" -c -o "$B/q4e.o" "$HERE/src/q4e.cu"
 wait "$P1" || die "src/gguf_min.cpp did not compile"
 wait "$P2" || die "src/q4e_serve.cpp did not compile"
-"${NV[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o"
+wait "$P3" || die "src/q4e_d2.cu did not compile"
+"${NV[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o"
 say "done: $B/q4e"
 
 if [ "${BENCH:-0}" = 1 ]; then
   say "compiling bench/pf_bench.cu (the chunked read against the windows; MAXPOS 40960 for its 36k read)"
-  nice -n 5 "${NV[@]}" -DQ4E_MAXPOS=40960 -o "$B/pf_bench" "$HERE/bench/pf_bench.cu" "$B/gguf_min.o" "$B/q4e_serve.o"
+  nice -n 5 "${NV[@]}" -DQ4E_MAXPOS=40960 -o "$B/pf_bench" "$HERE/bench/pf_bench.cu" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o"
   say "done: $B/pf_bench"
 fi
