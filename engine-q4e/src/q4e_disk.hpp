@@ -49,6 +49,11 @@ struct BufSpec {
 };
 
 struct DiskFile;
+// a point of a conversation without its rows: the recurrent states after npos of its tokens (a card's in each_slot_buf's order)
+struct StatePt {
+    std::vector<int> toks;
+    std::vector<uint8_t> st[2];
+};
 struct Parked {
     std::vector<int> toks;
     std::vector<Image> geo;   // its pictures (no rows)
@@ -66,6 +71,7 @@ struct Parked {
     double t = 0;       // when it was last used (seconds)
     std::shared_ptr<DiskFile> file;   // its file, null: not on disk
     long pt = 0;                      // its point's uid there
+    std::vector<std::shared_ptr<StatePt>> extra;   // points of its start to go to the file with it (prompts the pool had no room for)
 };
 
 inline double disk_now() {
@@ -119,6 +125,7 @@ public:
     const size_t* used = nullptr;        // the pool's used bytes
     double idle_s = 20;                  // a parked conversation this long unused is written even with room in the pool
     size_t budget = 0;                   // the files' bytes in all
+    std::vector<Parked> born;            // points the thread wrote from extra: the engine takes them into the vector (purge)
     double rate = 450e6;                 // measured bytes a second of the last large read
 
     bool on() const { return enabled; }
@@ -163,7 +170,9 @@ public:
     }
 
     // (engine thread, mu held) out: what is gone, and all but one of those that are on disk only through the same point
-    static void purge(std::vector<Parked>& v) {
+    void purge(std::vector<Parked>& v) {
+        for (Parked& p : born) v.push_back(std::move(p));
+        born.clear();
         std::vector<long> seen;
         std::stable_sort(v.begin(), v.end(), [](const Parked& a, const Parked& b) { return a.ram > b.ram; });
         v.erase(std::remove_if(v.begin(), v.end(), [&](const Parked& p) {
@@ -337,11 +346,12 @@ private:
     }
     // (mu held) the point uid is gone: what is on disk only through it is dead, what is in the pool is not on disk any more
     void lose(const std::shared_ptr<DiskFile>& f, long uid) {
-        for (Parked& p : *park)
-            if (p.file == f && (uid < 0 || p.pt == uid)) {
-                p.file.reset(), p.pt = 0;
-                if (!p.ram) p.dead = true;
-            }
+        for (std::vector<Parked>* v : {park, &born})
+            for (Parked& p : *v)
+                if (p.file == f && (uid < 0 || p.pt == uid)) {
+                    p.file.reset(), p.pt = 0;
+                    if (!p.ram) p.dead = true;
+                }
     }
     // (mu held)
     void drop(std::shared_ptr<DiskFile> f) {
@@ -550,6 +560,8 @@ private:
         const std::vector<Image> geo = p->geo;
         const bool prompt = p->prompt;
         const int n = (int) toks.size();
+        const long mine = p->used;
+        std::vector<std::shared_ptr<StatePt>> extra = p->extra;
         // the file that holds most of it already, when little of that file is lost (its tail past the shared start: at most a tenth)
         std::shared_ptr<DiskFile> f;
         int c = 0;
@@ -559,7 +571,7 @@ private:
             const int s = (int) (std::mismatch(toks.begin(), toks.begin() + m, q->toks.begin()).first - toks.begin());
             if (s > c && (s == n || (size_t) s * 10 >= q->toks.size() * 9) && same_geo(geo, q->geo, s)) f = q, c = s;
         }
-        if (f && c == n)   // there already (it came back from the disk and is parked again): the point is the same
+        if (f && c == n && extra.empty())   // there already (it came back from the disk and is parked again): the point is the same
             for (const auto& t : f->pts)
                 if (t.uid && t.npos == n) {
                     p->file = f, p->pt = t.uid;
@@ -568,7 +580,6 @@ private:
                 }
         // two branches of one conversation (a reply cut and sent again) share a file, and only one of them its last rows: the one
         // used last. The other is what the pool calls an older form: not written, first to go
-        const long mine = p->used;
         if (f && c < n && c < (int) f->toks.size()) {
             for (const Parked& q : *park)
                 if (q.file == f && q.used > mine)
@@ -582,7 +593,7 @@ private:
                     for (const auto& t : f->pts)
                         if (t.uid == q.pt && t.npos > c) q.stale = true;
         }
-        size_t need = 2 * st_bytes;
+        size_t need = 2 * st_bytes * (1 + extra.size());
         for (const BufSpec& b : sp) need += 2 * (b.fixed ? 0 : b.bytes(n) - b.bytes(c));
         if (need > budget || !room(need, f)) return false;
         const bool fresh = !f;
@@ -615,13 +626,21 @@ private:
         size_t slot = PTS;
         for (size_t i = 0; i < f->pts.size(); ++i)
             if (f->pts[i].uid && !keeps && f->pts[i].npos > c) lose(f, f->pts[i].uid), f->pts[i] = {}, cut = true;
-        for (size_t i = 0; i < f->pts.size(); ++i)
-            if (!f->pts[i].uid) slot = i;
-        if (slot == PTS) {
-            slot = 0;
-            for (size_t i = 1; i < f->pts.size(); ++i)
-                if (f->pts[i].npos < f->pts[slot].npos) slot = i;
-            lose(f, f->pts[slot].uid), f->pts[slot] = {}, cut = true;
+        std::vector<size_t> xs;   // extra's places
+        auto place = [&] {
+            size_t q = PTS;
+            for (size_t i = 0; i < f->pts.size(); ++i)
+                if (!f->pts[i].uid && i != slot && std::find(xs.begin(), xs.end(), i) == xs.end()) return i;
+            for (size_t i = 0; i < f->pts.size(); ++i)
+                if (i != slot && f->pts[i].uid && (q == PTS || f->pts[i].npos < f->pts[q].npos)) q = i;
+            lose(f, f->pts[q].uid), f->pts[q] = {}, cut = true;
+            return q;
+        };
+        slot = place();
+        if (extra.size() > PTS / 2) extra.erase(extra.begin(), extra.end() - PTS / 2);
+        for (size_t i = 0; i < extra.size(); ++i) {
+            const size_t q = place();
+            xs.push_back(q);
         }
         const int old = (int) f->toks.size();
         lk.unlock();
@@ -647,7 +666,14 @@ private:
             }
         };
         std::vector<uint8_t> b(st_bytes);
-        const int rows = keeps ? old : n;
+        std::vector<DiskFile::Pt> xp(extra.size());
+        for (size_t i = 0; i < extra.size(); ++i) {
+            xp[i].npos = (int) extra[i]->toks.size(), xp[i].prompt = true;
+            for (int cd = 0; cd < 2; ++cd) {
+                xp[i].sum[cd] = disk_sum(extra[i]->st[cd].data(), st_bytes);
+                push(extra[i]->st[cd].data(), st_bytes, st_at(xs[i], cd));
+            }
+        }
         for (int cd = 0; cd < 2; ++cd) {
             size_t off = 0, so = 0;
             for (size_t i = 0; i < nb; ++i) {
@@ -693,8 +719,15 @@ private:
         if (!keeps) f->toks = toks, f->geo = geo;
         np.uid = next_uid++;
         f->pts[slot] = np;
+        for (size_t i = 0; i < extra.size(); ++i) {
+            xp[i].uid = next_uid++;
+            f->pts[xs[i]] = xp[i];
+            Parked q;
+            q.toks = extra[i]->toks, q.geo = geo, q.ram = false, q.prompt = true, q.used = mine, q.t = disk_now(), q.file = f, q.pt = xp[i].uid;
+            q.geo.erase(std::remove_if(q.geo.begin(), q.geo.end(), [&](const Image& g) { return g.cell >= xp[i].npos; }), q.geo.end());
+            born.push_back(std::move(q));
+        }
         f->stamp = (int64_t) std::time(nullptr);
-        (void) rows;
         lk.unlock();
         write_header(*f);
         if (fresh) {   // the name itself on the disk
@@ -704,7 +737,7 @@ private:
         lk.lock();
         f->disk = blocks(f->fd);
         p = find(id);
-        if (p) p->file = f, p->pt = np.uid;
+        if (p) p->file = f, p->pt = np.uid, p->extra.clear();
         done.ok = true;
         std::fprintf(stderr, "q4e: parked conversation of %d tokens%s to disk: %.0f MB written (%d shared) in %.1f s; %zu files, %.1f GB\n", n,
                      prompt ? " (its prompt)" : "", wrote / 1e6, c, disk_now() - t0, files.size(), files_bytes() / 1e9);

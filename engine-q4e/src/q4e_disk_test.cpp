@@ -72,12 +72,12 @@ struct Sim {
             p->off = at, at += p->bytes;
         }
     }
-    void put(const std::vector<int>& t, bool prompt) {
+    void put(const std::vector<int>& t, bool prompt, int at = 0) {   // at: with the states after its first at tokens
         const size_t b = bytes((int) t.size());
         std::vector<uint8_t> x[2];
         for (int c = 0; c < 2; ++c) fill(sp, t, c, x[c]);
         std::unique_lock<std::mutex> lk(d->mu);
-        DiskPark::purge(park);
+        d->purge(park);
         for (auto& p : park) if (p.ram && p.toks == t) { p.used = ++clock, p.t = disk_now(), p.stale = false; return; }
         size_t off;
         while ((off = fit(b)) == SIZE_MAX) {
@@ -97,6 +97,17 @@ struct Sim {
         Parked p;
         p.toks = t, p.off = off, p.bytes = b, p.used = ++clock, p.prompt = prompt, p.id = ++ids, p.t = disk_now();
         for (int c = 0; c < 2; ++c) std::memcpy(p.h[c] = pool[c].data() + off, x[c].data(), b);
+        if (at > 0 && at < (int) t.size()) {
+            auto q = std::make_shared<StatePt>();
+            q->toks.assign(t.begin(), t.begin() + at);
+            for (int c = 0; c < 2; ++c) {
+                std::vector<uint8_t> y;
+                fill(sp, q->toks, c, y);
+                size_t o = 0;
+                for (auto& z : sp) { if (z.fixed) q->st[c].insert(q->st[c].end(), y.begin() + (long) o, y.begin() + (long) (o + z.fixed)); o += z.bytes(at); }
+            }
+            p.extra.push_back(q);
+        }
         used += b;
         park.push_back(p);
         lk.unlock();
@@ -138,7 +149,7 @@ int main(int argc, char** argv) {
     std::mt19937 r(argc > 3 ? (unsigned) std::atoi(argv[3]) : 1);
     if (std::system(("rm -rf '" + dir + "'").c_str())) return 2;
     std::vector<std::vector<int>> conv;
-    long back = 0, disk = 0, lost = 0, bad = 0, thrown = 0, miss = 0;
+    long back = 0, disk = 0, lost = 0, bad = 0, thrown = 0, miss = 0, edits = 0;
     auto grow = [&](std::vector<int>& c, int n) { for (int i = 0; i < n && (int) c.size() < MP; ++i) c.push_back((int) (r() % 50000)); };
     const size_t one = [] { size_t b = 0; for (auto& s : spec()) b += s.bytes(MP); return b; }();
     for (int life = 0; life < 4; ++life) {   // four servers, one after the other
@@ -147,7 +158,7 @@ int main(int argc, char** argv) {
             const int k = (int) (r() % 10);
             if (conv.size() < 8 || (k == 0 && conv.size() < 14)) { conv.emplace_back(); grow(conv.back(), 300 + (int) (r() % 9000)); s.put(conv.back(), true); continue; }
             std::vector<int>& c = conv[r() % conv.size()];
-            if (k < 7) { if (s.get(c) == 0) ++miss; std::vector<int> p = c; grow(c, 50 + (int) (r() % 1500)); if (k < 3) s.put(c, true); grow(c, 20 + (int) (r() % 700)); s.put(c, false); }
+            if (k < 7) { if (s.get(c) == 0) ++miss; std::vector<int> p = c; grow(c, 50 + (int) (r() % 1500)); if (k < 3) s.put(c, true); const int at = (int) c.size(); grow(c, 20 + (int) (r() % 700)); s.put(c, false, k > 4 ? at : 0); if (k > 5) { std::vector<int> e(c.begin(), c.begin() + at); s.get(e), ++edits; } }
             else if (k == 7) { c.resize(c.size() * (size_t) (10 + r() % 90) / 100 + 1); grow(c, 400); s.put(c, false); }   // an edit
             else if (k == 8) { if (c.size() > 2) c.resize(c.size() - 1), grow(c, 60), s.put(c, false); }                      // a reply sent again
             else s.get(c);
@@ -158,7 +169,7 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(700));
         s.d->stop();
     }
-    std::printf("back %ld (%ld from disk), not readable %ld, thrown out %ld, not found %ld, WRONG %ld\n", back, disk, lost, thrown, miss, bad);
+    std::printf("back %ld (%ld from disk), not readable %ld, thrown out %ld, not found %ld, prompts asked again %ld, WRONG %ld\n", back, disk, lost, thrown, miss, edits, bad);
     int fail = bad || lost || thrown || disk < 20;
     {   // another model's files are not taken, nor deleted
         Sim s(one * 3 / 2, dir, 2 * one * 60, "fp2");

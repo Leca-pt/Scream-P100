@@ -3570,6 +3570,7 @@ struct Engine {
     size_t park_used = 0;
     long park_clock = 0;
     long park_ids = 0;
+    std::vector<std::shared_ptr<StatePt>> state_pts;   // prompts' states waiting for their conversation to be parked
     DiskPark disk;   // (after park: its thread ends first)
     long park_guard = -1;   // the used stamp of the parked conversation park_touch marked: the next park_slot does not throw it out
     // --conversation-cache-mib (serve_main sets it from the args before the first park_cap()): q4e's conversation cache IS the
@@ -3643,7 +3644,7 @@ struct Engine {
         if (npos < pmin || !park_cap()) return;
         {
             std::lock_guard<std::mutex> g(disk.mu);
-            DiskPark::purge(park);
+            disk.purge(park);
             for (Parked& p : park)
                 if (p.ram && p.toks == h) {
                     p.used = ++park_clock, p.t = disk_now(), p.stale = false;
@@ -3736,7 +3737,28 @@ struct Engine {
             park_used -= park[(size_t) o].bytes;
             park.erase(park.begin() + o);
         }
-        if (off == SIZE_MAX) return;
+        if (off == SIZE_MAX) {
+            if (!at_ckpt || !disk.on()) return;
+            // (23 Dec) no room for a prompt as read: its states alone (its rows are the conversation's), to go to the file with the
+            // conversation when that is parked, so the same prompt or an edit of what follows it finds it there
+            auto x = std::make_shared<StatePt>();
+            x->toks = h;
+            for (auto& kc : k) {
+                CK(cudaSetDevice(kc.dev));
+                std::map<const void*, size_t> cko;
+                each_state(kc, [&](float* st, size_t o, size_t) { cko[st] = o; });
+                size_t o = 0;
+                each_slot_buf(kc, 0, npos, [&](void* src, size_t n, bool state, bool) {
+                    if (!state) return;
+                    x->st[kc.c].resize(o + n);
+                    CK(cudaMemcpy(x->st[kc.c].data() + o, kc.ck + cko.at(src), n, cudaMemcpyDeviceToHost));
+                    o += n;
+                });
+            }
+            state_pts.push_back(std::move(x));
+            if (state_pts.size() > 8) state_pts.erase(state_pts.begin());
+            return;
+        }
         Parked p;
         p.toks = h, p.geo = geo_upto(s, npos), p.off = off, p.bytes = bytes, p.used = ++park_clock, p.prompt = at_ckpt;
         for (auto& kc : k) {
@@ -3756,6 +3778,12 @@ struct Engine {
         const size_t npark = [&] {
             std::lock_guard<std::mutex> g(disk.mu);
             p.id = ++park_ids, p.t = disk_now();
+            if (!at_ckpt)
+                for (size_t i = 0; i < state_pts.size();) {
+                    const std::vector<int>& t = state_pts[i]->toks;
+                    if (t.size() < h.size() && std::equal(t.begin(), t.end(), h.begin())) p.extra.push_back(state_pts[i]), state_pts.erase(state_pts.begin() + (long) i);
+                    else ++i;
+                }
             park_used += bytes;
             park.push_back(std::move(p));
             return (size_t) std::count_if(park.begin(), park.end(), [](const Parked& q) { return q.ram; });
