@@ -1293,7 +1293,8 @@ __global__ void __launch_bounds__(256) k_pf_idx_score(const float* __restrict__ 
             for (int e = tid; e < NB * 8; e += 256) {
                 const int row = e >> 3, c4 = e & 7;
                 const int j = min(j0 + row, nvt - 1);
-                ks[row][c4] = ldh4(Kpool + (size_t) j * IDX_D + d0 + 4 * c4);
+                const float4 v = ldh4(Kpool + (size_t) j * IDX_D + d0 + 4 * c4);
+                ks[row][c4] = make_float4(v.y, v.z, v.w, v.x);   // a quarter turn: q's and k's value of a dim in different register banks
             }
             __syncthreads();
 #pragma unroll
@@ -1306,7 +1307,7 @@ __global__ void __launch_bounds__(256) k_pf_idx_score(const float* __restrict__ 
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
 #pragma unroll
-                    for (int j = 0; j < JB; ++j) acc[i][j] += qq[i].x * kk[j].x + qq[i].y * kk[j].y + qq[i].z * kk[j].z + qq[i].w * kk[j].w;
+                    for (int j = 0; j < JB; ++j) acc[i][j] += qq[i].x * kk[j].w + qq[i].y * kk[j].x + qq[i].z * kk[j].y + qq[i].w * kk[j].z;
             }
         }
 #pragma unroll

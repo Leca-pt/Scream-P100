@@ -11,6 +11,10 @@
 # Output: engine-q4e/build/q4e. src/q4e.cu is one large translation unit (every window size has its own kernels and graphs):
 # it compiles in 6-10 minutes on one core and takes ~3 GB of RAM. Never build beside a loaded engine on a machine that is short
 # of RAM.
+#
+# The P100 build (sm_60) runs engine-mg/tools/sassfix.py between ptxas and fatbinary: it takes the register bank conflicts out of the
+# read's product k_gemm3 (the same instructions, other register numbers; read back and compared). +2.5 % reading at 125 W, a few minutes
+# more the first time (the plans are kept in ~/.cache/sassfix). Q4E_SASSFIX=0, or no python3: plain nvcc.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
@@ -41,8 +45,26 @@ P1=$!
 P2=$!
 "${NV[@]}" -c -o "$B/q4e_d2.o" "$HERE/src/q4e_d2.cu" &
 P3=$!
-say "compiling src/q4e.cu (6-10 minutes)"
-nice -n 5 "${NV[@]}" -c -o "$B/q4e.o" "$HERE/src/q4e.cu"
+FIX="$ROOT/engine-mg/tools/sassfix.py"
+if [ "${ARCH:-sm_60}" = sm_60 ] && [ "${Q4E_SASSFIX:-1}" != 0 ] && [ -f "$FIX" ] && command -v python3 > /dev/null; then
+  say "compiling src/q4e.cu, then its registers (12-20 minutes the first time)"
+  K="$B/keep"; rm -rf "${K:?}"; mkdir -p "$K"
+  # nvcc's own steps with one more behind ptxas
+  (cd "$K" && "${NV[@]}" --keep --keep-dir "$K" --dryrun -c -o "$B/q4e.o" "$HERE/src/q4e.cu" 2>&1 | sed -n 's/^#\$ //p' > steps.sh)
+  awk -v fix="$FIX" -v names="${Q4E_SASSFIX_KERNELS:-k_gemm3}" '
+    /^[A-Za-z_][A-Za-z_0-9]*=/ { p = index($0, "="); v = substr($0, p + 1); gsub(/"/, "\\\"", v); print "export " substr($0, 1, p) "\"" v "\""; next }
+    { print $0 " || exit 1" }
+    /(^|[ \/"])ptxas / { if (match($0, /-o "[^"]+\.cubin"/)) { c = substr($0, RSTART + 4, RLENGTH - 5); print "python3 \"" fix "\" \"" c "\" \"" c ".fix\" " names " && mv \"" c ".fix\" \"" c "\" || exit 1" } }
+  ' "$K/steps.sh" > "$K/steps2.sh"
+  grep -q sassfix "$K/steps2.sh" || die "no ptxas step found for sassfix (Q4E_SASSFIX=0 builds without it)"
+  (cd "$K" && PATH="$(dirname "$NVCC"):$PATH" SASSFIX_QUIET=1 SASSFIX_CACHE="${SASSFIX_CACHE:-$HOME/.cache/sassfix}" nice -n 5 bash steps2.sh > "$B/q4e.log" 2>&1) ||
+    { tail -5 "$B/q4e.log" >&2; die "src/q4e.cu did not compile ($B/q4e.log; Q4E_SASSFIX=0 builds without the register step)"; }
+  say "$(grep '^sassfix' "$B/q4e.log" | awk '{a += $(NF-2); b += $NF; n++} END {print "sassfix: " n " kernels, bank conflicts " a " -> " b}')"
+  rm -rf "${K:?}"
+else
+  say "compiling src/q4e.cu (6-10 minutes)"
+  nice -n 5 "${NV[@]}" -c -o "$B/q4e.o" "$HERE/src/q4e.cu"
+fi
 wait "$P1" || die "src/gguf_min.cpp did not compile"
 wait "$P2" || die "src/q4e_serve.cpp did not compile"
 wait "$P3" || die "src/q4e_d2.cu did not compile"

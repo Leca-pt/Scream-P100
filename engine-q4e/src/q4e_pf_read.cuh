@@ -14,6 +14,10 @@
 #include <functional>
 
 #include "q4e_pf.cuh"
+#if !Q4E_F32 && !defined(Q4E_TITAN)   // the P100's f16 prompt path
+#include "q4e_g3.cuh"
+#define Q4E_G3 1
+#endif
 
 namespace q4e {
 namespace pf {
@@ -48,12 +52,67 @@ void run_gemm(const P& p, dim3 g, cudaStream_t st) {
     else if (g_fold == 2) k_gemm<P, NT, RG, RL, TL, 2><<<g, NT, 0, st>>>(p);
     else k_gemm<P, NT, RG, RL, TL, 0><<<g, NT, 0, st>>>(p);
 }
+#ifdef Q4E_G3
+// ---------------------------------------------------------------- Q4E_PF_G3 (23 Dec 2026): the products through k_gemm3 (q4e_g3.cuh)
+// Bits: 1 the Q8_0 matrices, 2 the mixers' up, 4 the experts (tiles of 128 x 32 as before: 256 x 64 with a rest of 128 x 32 was +3-11 %
+// in bench/mb_g3.cu and nothing in the engine); 0: k_gemm. Tiles of 128 x 128 (P100 at 125 W: 6176 x 2048 +24 %,
+// 2048 x 2048 +12 %) where they are three or more for each of the 56 SMs, else 64 x 64 (+4-7 %; 64 big tiles leave SMs idle).
+// Only matrices the short decoders fit (g3_fit). The f16 sums go to f32 every 64 columns (every 128: 1 % faster, farther from the sums). A sum's bits do not depend on the tile
+inline int g_g3 = 7;
+template <class P, class F, int NT, int RG, int RL, int TL>
+void run_g3(const P& p, dim3 g, cudaStream_t st) {
+    k_gemm3<P, F, NT, RG, RL, TL, 1><<<g, NT, 0, st>>>(p);
+}
+// T tokens as tiles of 128 and a rest of up to 64 in one of 64: f(first token, tokens, 128 or 64)
+template <class Fn>
+void g3_split(int T, Fn&& f) {
+    const int r = T % 128, big = r > 0 && r <= 64 ? T - r : T;
+    if (big > 0) f(0, big, 128);
+    if (big < T) f(big, T - big, 64);
+}
+template <class F>
+void dense8_g3f(const Dense8& p, int splits, cudaStream_t st) {
+    if ((p.M / 128) * (p.T / 128) * splits < 3 * 56) {
+        run_g3<Dense8, F, 128, 8, 8, 4>(p, dim3(cdiv(p.M, 64), cdiv(p.T, 64), splits), st);
+        return;
+    }
+    g3_split(p.M, [&](int r0, int m, int bm) {
+        g3_split(p.T, [&](int t0, int t, int bt) {
+            Dense8 q = p;
+            q.q += (size_t) r0 * p.ldw, q.d += (size_t) r0 * (p.ldw / 32), q.M = m;
+            q.X += (size_t) t0 * p.ldx, q.T = t;
+            q.Y += (size_t) t0 * p.ldy + r0;
+            if (q.gs) q.gs += (size_t) t0 * p.gstride;
+            if (bm == 128 && bt == 128) run_g3<Dense8, F, 256, 16, 8, 8>(q, dim3(cdiv(m, 128), cdiv(t, 128), splits), st);
+            else run_g3<Dense8, F, 128, 8, 8, 4>(q, dim3(cdiv(m, 64), cdiv(t, 64), splits), st);
+        });
+    });
+}
+// true: launched
+inline bool dense8_g3(const Mat& m, const Dense8& p, int splits, cudaStream_t st) {
+    if (!(g_g3 & 1) || !g3_fit(m.q8) || ((uintptr_t) p.d & 3) || ((uintptr_t) p.q & 15) || ((uintptr_t) p.X & 15)) return false;
+    if (p.K == 2048 && p.ldw == 2048 && p.ldx == 2048) dense8_g3f<G3Dense<2048, 2048, 2048>>(p, splits, st);
+    else if (p.K == 2048 && p.ldw == 8192 && p.ldx == 8192) dense8_g3f<G3Dense<2048, 8192, 8192>>(p, splits, st);
+    else if (p.K == 256 && p.ldw == 256 && p.ldx == 256) dense8_g3f<G3Dense<256, 256, 256>>(p, splits, st);
+    else return false;
+    return true;
+}
+inline bool hcup_g3(const Mat& m, const HcUp& p, cudaStream_t st) {
+    if (!(g_g3 & 2) || !g3_fit(m.q8)) return false;
+    run_g3<HcUp, G3Dense<256, 256, 256>, 128, 8, 8, 4>(p, dim3(D / 64, cdiv(p.T, 64)), st);
+    return true;
+}
+template <int TY> constexpr bool g3_ty() { return TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K || TY == T_Q6_KX; }
+#endif
 // Y (+)= g scale W . X for Q8_0 rows 0..M-1 of m (rows ldw = m.ncols long), splits of K columns
 inline void dense8(const Mat& m, int M, int K, int splits, const __half* X, int ldx, int T, float* Y, int ldy, size_t ysplit, float scale, int acc,
                    const float* gs, int gstride, cudaStream_t st, int cfg = -1, int col0 = 0) {   // col0: K columns from there on
     if (!m.q8) throw std::runtime_error("q4e-pf: a dense product needs Q8_0");
     const Dense8 p{m.q8 + col0, m.q8d + col0 / 32, M, K, m.ncols, X, ldx, T, Y, ldy, ysplit, scale, acc, gs, gstride};
     cfg = cfg < 0 ? g_cfg : cfg;
+#ifdef Q4E_G3
+    if (dense8_g3(m, p, splits, st)) return;
+#endif
     if (cfg == 1) run_gemm<Dense8, 128, 16, 8, 8>(p, dim3(cdiv(M, 128), cdiv(T, 64), splits), st);
     else if (cfg == 2) run_gemm<Dense8, 128, 8, 8, 4>(p, dim3(cdiv(M, 64), cdiv(T, 64), splits), st);
     else run_gemm<Dense8, 256, 16, 8, 4>(p, dim3(cdiv(M, 128), cdiv(T, 64), splits), st);
@@ -144,7 +203,7 @@ struct Bufs {
         }
         Carve n;
         lay(n, b, nh, tm, mtp);
-        Carve c{dmal<char>(n.used)};
+        Carve c{dmal<char>(n.used + (2u << 20))};   // k_gemm3 reads token rows up to a whole tile (their sums are not written)
         lay(c, b, nh, tm, mtp);
     }
     // the bytes of a card's two halves of tm tokens (all but a few small ones: make_reader's choice of the chunk)
@@ -265,6 +324,9 @@ struct Chunk {
         k_pf_lo<<<T, LR, 0, b.st>>>(b.lip, (size_t) T * LR, b.li, b.lo);
         const HcUp p{up.q8, up.q8d, b.lo, T, LR, b.res, b.rs, norm, b.mixed, b.mixed_h};
         // tiles of 64 x 64 (5 Dec, 2,048 tokens: 1.259 ms against 1.353 with 128 x 64; the same sums)
+#ifdef Q4E_G3
+        if (hcup_g3(up, p, b.st)) return;
+#endif
         run_gemm<HcUp, 128, 8, 8, 4>(p, dim3(D / 64, cdiv(T, 64)), b.st);
     }
     static void ple(Bufs& b, const Layer& L, int T) {
@@ -486,6 +548,10 @@ struct Chunk {
             else if (tsh == 3) k_gemm32<MoeGU<TY>, 64, 8, 8, 1><<<dim3(maxt, FFH / 32), 64, 0, b.st>>>(p);
             else if (g_mbt == 16) run_gemm<MoeGU<TY>, 128, 32, 8, 4>(p, dim3(maxt, FFH / 128), b.st);
 #else
+#ifdef Q4E_G3
+            if constexpr (g3_ty<TY>())
+                if ((g_g3 & 4) && g_mbt == 32 && g3_fit(L.gate_e)) return run_g3<MoeGU<TY>, G3Exp<TY, true>, 128, 16, 8, 4>(p, dim3(maxt, FFH / 64), b.st);
+#endif
             if (g_mbt == 16) run_gemm<MoeGU<TY>, 128, 32, 8, 4>(p, dim3(maxt, FFH / 128), b.st);
 #endif
             else if (g_mbt == 64) run_gemm<MoeGU<TY>, 128, 8, 8, 4>(p, dim3(maxt, 2 * FFH / 64), b.st);   // 64 rows x 64 slots
@@ -505,6 +571,10 @@ struct Chunk {
             else if (tsh == 3) k_gemm32<MoeDown<TY>, 64, 8, 8, 1><<<dim3(maxt, N / 64), 64, 0, b.st>>>(p);
             else if (g_mbt == 16) run_gemm<MoeDown<TY>, 128, 32, 8, 4>(p, dim3(maxt, N / 256), b.st);
 #else
+#ifdef Q4E_G3
+            if constexpr (g3_ty<TY>())
+                if ((g_g3 & 4) && g_mbt == 32 && g3_fit(L.down_e)) return run_g3<MoeDown<TY>, G3Exp<TY, false>, 128, 16, 8, 4>(p, dim3(maxt, N / 128), b.st);
+#endif
             if (g_mbt == 16) run_gemm<MoeDown<TY>, 128, 32, 8, 4>(p, dim3(maxt, N / 256), b.st);
 #endif
             else if (g_mbt == 64) run_gemm<MoeDown<TY>, 128, 8, 8, 4>(p, dim3(maxt, N / 64), b.st);
@@ -1177,6 +1247,9 @@ inline Reader* make_reader(Engine& en, bool mtp, bool slots = false) {
     if (const char* e = std::getenv("Q4E_PF_QK")) g_qk = std::max(1, std::atoi(e));
 #ifdef Q4E_TITAN
     if (const char* e = std::getenv("Q4E_PF_CFG")) g_cfg = std::max(1, std::min(3, std::atoi(e)));   // the dense tile shape
+#endif
+#ifdef Q4E_G3
+    if (const char* e = std::getenv("Q4E_PF_G3")) g_g3 = std::atoi(e) & 7;
 #endif
     if (const char* e = std::getenv("Q4E_PF_MBT")) g_mbt = std::atoi(e) == 16 || std::atoi(e) == 64 ? std::atoi(e) : 32;   // expert tile slots
 #ifdef Q4E_TITAN
