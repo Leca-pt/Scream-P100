@@ -42,6 +42,7 @@
 #include "q4e_win.cuh"
 #include "q4e_top.cuh"
 #include "q4e_serve.hpp"
+#include "q4e_disk.hpp"
 #include "q4e_d2.hpp"
 
 namespace q4e {
@@ -3562,19 +3563,14 @@ struct Engine {
     // something writes over it, and back into a slot when a prompt starts with all of it (Strata's conversation cache does this for
     // its engine). A card's bytes in the order each_slot_buf visits them, in a pool of page-locked memory a card (made at the first
     // park: page-locking each one's own took ~125 ms of its ~130), first fit
-    struct Parked {
-        std::vector<int> toks;
-        std::vector<Image> geo;   // its pictures (no rows)
-        uint8_t* h[2] = {};
-        size_t off = 0, bytes = 0;   // its place in the pools, its size (a card's)
-        long used = 0;               // the last park or bring back (the oldest goes first)
-        bool pin = false;            // never thrown out to make room (a decoding conversation parked for a moment)
-        bool prompt = false;         // a prompt as read (park_slot at_ckpt), not a whole conversation
-    };
+    // (23 Dec) Parked is in q4e_disk.hpp: with Q4E_PARK_DISK a conversation can be parked on disk only (ram false: no place in the
+    // pools). The vector's shape, and the disk's fields of its elements, change under disk.mu: the disk's thread reads them
     std::vector<Parked> park;
     uint8_t* park_pool[2] = {};
     size_t park_used = 0;
     long park_clock = 0;
+    long park_ids = 0;
+    DiskPark disk;   // (after park: its thread ends first)
     long park_guard = -1;   // the used stamp of the parked conversation park_touch marked: the next park_slot does not throw it out
     // --conversation-cache-mib (serve_main sets it from the args before the first park_cap()): q4e's conversation cache IS the
     // park pool, so a flag above 0 sets its budget. The templates pass 0 ("not given": the flag used to be ignored, and a 0
@@ -3597,7 +3593,8 @@ struct Engine {
     // the first gap of bytes in the pools (SIZE_MAX: none)
     size_t park_fit(size_t bytes) const {
         std::vector<std::pair<size_t, size_t>> u;
-        for (const Parked& p : park) u.push_back({p.off, p.off + p.bytes});
+        for (const Parked& p : park)
+            if (p.ram) u.push_back({p.off, p.off + p.bytes});
         std::sort(u.begin(), u.end());
         size_t at = 0;
         for (const auto& r : u) {
@@ -3644,11 +3641,15 @@ struct Engine {
         const std::vector<int> h(slot_hist(s).begin(), slot_hist(s).begin() + (at_ckpt ? ck_pos : (long) slot_hist(s).size()));
         const int npos = (int) h.size();
         if (npos < pmin || !park_cap()) return;
-        for (Parked& p : park)
-            if (p.toks == h) {
-                p.used = ++park_clock;
-                return;
-            }
+        {
+            std::lock_guard<std::mutex> g(disk.mu);
+            DiskPark::purge(park);
+            for (Parked& p : park)
+                if (p.ram && p.toks == h) {
+                    p.used = ++park_clock, p.t = disk_now(), p.stale = false;
+                    return;
+                }
+        }
         size_t bytes = 0;
         each_slot_buf(k[0], s, npos, [&](void*, size_t n, bool, bool) { bytes += n; });
         if (bytes > park_cap()) return;
@@ -3678,7 +3679,8 @@ struct Engine {
         auto pick = [&](bool fam) {   // the oldest that may go (fam: of the older forms only); -1: none
             long o = -1;
             for (size_t i = 0; i < park.size(); ++i)
-                if (!park[i].pin && park[i].used != guard && (!fam || family(park[i])) && (o < 0 || park[i].used < park[(size_t) o].used))
+                if (park[i].ram && !park[i].wr && !park[i].pin && park[i].used != guard && (!fam || family(park[i])) &&
+                    (o < 0 || park[i].used < park[(size_t) o].used))
                     o = (long) i;
             return o;
         };
@@ -3698,9 +3700,39 @@ struct Engine {
             // parked, and that agent's next turn was read whole (Q4E_PARK_PROMPT_EVICT=1: as before)
             static const bool pevict = [] { const char* e = std::getenv("Q4E_PARK_PROMPT_EVICT"); return e && std::string(e) == "1"; }();
             if (o < 0 && ((!at_ckpt && !soft) || pevict)) o = pick(false);
+            if (disk.on()) {
+                // (23 Dec) the disk: one whose copy is complete leaves the pool and stays findable; when none is, the oldest is
+                // waited for (its copy is quicker than its next turn read whole), unless it is an older form
+                std::unique_lock<std::mutex> lk(disk.mu);
+                if (o >= 0 && !DiskPark::clean(park[(size_t) o]) && !family(park[(size_t) o])) {
+                    for (size_t i = 0; i < park.size(); ++i) {
+                        const Parked& q = park[i];
+                        if (q.ram && !q.wr && !q.pin && q.used != guard && DiskPark::clean(q) && (!DiskPark::clean(park[(size_t) o]) || q.used < park[(size_t) o].used))
+                            o = (long) i;
+                    }
+                    if (!DiskPark::clean(park[(size_t) o]) && !park[(size_t) o].stale && disk.flush(lk, park[(size_t) o].id)) continue;
+                }
+                if (o < 0 && !at_ckpt && !soft) {   // nothing may go now: one that is being written may, once it is
+                    bool w = false;
+                    for (const Parked& q : park) w = w || (q.ram && q.wr && !q.pin && q.used != guard);
+                    if (w) {
+                        disk.cv.wait(lk);
+                        continue;
+                    }
+                }
+                if (o >= 0 && park[(size_t) o].wr) continue;
+                if (o >= 0 && DiskPark::clean(park[(size_t) o])) {
+                    Parked& q = park[(size_t) o];
+                    std::fprintf(stderr, "q4e: parked conversation of %zu tokens out of memory, on disk\n", q.toks.size());
+                    park_used -= q.bytes;
+                    q.bytes = 0, q.off = 0, q.h[0] = q.h[1] = nullptr, q.ram = false;
+                    continue;
+                }
+            }
             if (o < 0) break;
             std::fprintf(stderr, "q4e: parked conversation of %zu tokens thrown out (%s)\n", park[(size_t) o].toks.size(),
                          family(park[(size_t) o]) ? "an older form of the one parked now" : "the oldest");
+            std::lock_guard<std::mutex> g(disk.mu);
             park_used -= park[(size_t) o].bytes;
             park.erase(park.begin() + o);
         }
@@ -3721,19 +3753,27 @@ struct Engine {
             });
         }
         sync();
-        park_used += bytes;
-        park.push_back(std::move(p));
+        const size_t npark = [&] {
+            std::lock_guard<std::mutex> g(disk.mu);
+            p.id = ++park_ids, p.t = disk_now();
+            park_used += bytes;
+            park.push_back(std::move(p));
+            return (size_t) std::count_if(park.begin(), park.end(), [](const Parked& q) { return q.ram; });
+        }();
+        disk.cv.notify_all();
         char cmp[48] = "";
         if (cms >= 0) std::snprintf(cmp, sizeof cmp, " (the pool compacted: %.0f ms)", cms);
         std::fprintf(stderr, "q4e: slot %d's conversation (%d tokens%s, %.1f MB a card) parked in %.1f ms%s; %zu parked, %.2f GB\n", s, npos,
                      at_ckpt ? ", its prompt" : "", bytes / 1e6,
-                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count(), cmp, park.size(), park_used / 1e9);
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count(), cmp, npark, park_used / 1e9);
     }
     // the parked conversations moved to the pools' start in their order, so the gaps between them are one at the end (host
     // memory: memmove, a thread a card; the cards' copies to and from the pools are done, park_slot and unpark sync)
     void park_compact() {
-        std::vector<size_t> ord(park.size());
-        for (size_t i = 0; i < ord.size(); ++i) ord[i] = i;
+        std::lock_guard<std::mutex> g(disk.mu);
+        std::vector<size_t> ord;
+        for (size_t i = 0; i < park.size(); ++i)
+            if (park[i].ram) ord.push_back(i);
         std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return park[a].off < park[b].off; });
         std::vector<size_t> to(park.size());
         size_t at = 0;
@@ -3745,32 +3785,48 @@ struct Engine {
         std::thread t1(move, (int) k[1].c);
         move(k[0].c);
         t1.join();
-        for (size_t i = 0; i < park.size(); ++i) {
+        for (size_t i : ord) {
             park[i].off = to[i];
             for (auto& kc : k) park[i].h[kc.c] = park_pool[kc.c] + to[i];
         }
     }
-    // the parked conversation that ids starts with, the longest (-1: none); its length in len
-    int park_find(const int* ids, int n, int& len) const {
+    // the parked conversation that ids starts with, the longest (-1: none); its length in len. One on disk only when it is worth
+    // its read: the tokens it holds past what is at hand (have: the caller's; the best in memory) against a read of the prompt
+    int park_find(const int* ids, int n, int& len, int have = 0) {
+        std::lock_guard<std::mutex> g(disk.mu);
         int best = -1;
         len = 0;
         for (size_t i = 0; i < park.size(); ++i) {
             const std::vector<int>& t = park[i].toks;
-            if ((int) t.size() > n || (int) t.size() <= len || !std::equal(t.begin(), t.end(), ids)) continue;
+            if (!park[i].ram || (int) t.size() > n || (int) t.size() <= len || !std::equal(t.begin(), t.end(), ids)) continue;
+            best = (int) i, len = (int) t.size();
+        }
+        if (!disk.on()) return best;
+        const int hand = std::max(have, len);
+        for (size_t i = 0; i < park.size(); ++i) {
+            const std::vector<int>& t = park[i].toks;
+            if (park[i].ram || park[i].dead || (int) t.size() > n || (int) t.size() <= std::max(len, hand) || !std::equal(t.begin(), t.end(), ids)) continue;
+            if (((int) t.size() - hand) / 1800.0 < 0.2 + disk.read_s((int) t.size())) continue;
             best = (int) i, len = (int) t.size();
         }
         return best;
     }
     // parked conversation i counts as used now: a park_slot before its unpark throws the others out first. park_slot moves the
     // indices (it erases the oldest), so the conversation is looked up again after it
-    void park_touch(int i) { park[(size_t) i].used = park_guard = ++park_clock; }   // (and the next park_slot keeps it)
+    void park_touch(int i) {
+        std::lock_guard<std::mutex> g(disk.mu);
+        park[(size_t) i].used = park_guard = ++park_clock, park[(size_t) i].t = disk_now();
+    }   // (and the next park_slot keeps it)
     // the parked conversation that is exactly toks (-1: none); pinned, or not, so no park_slot throws it out meanwhile
     int park_exact(const std::vector<int>& toks) const {
-        int len = 0;
-        const int i = park_find(toks.data(), (int) toks.size(), len);
-        return i >= 0 && len == (int) toks.size() ? i : -1;
+        for (size_t i = 0; i < park.size(); ++i)
+            if (park[i].ram && park[i].toks == toks) return (int) i;
+        return -1;
     }
-    void park_pin(int i, bool on) { park[(size_t) i].pin = on; }
+    void park_pin(int i, bool on) {
+        std::lock_guard<std::mutex> g(disk.mu);
+        park[(size_t) i].pin = on;
+    }
     // a card's bytes slot s's first npos positions take parked
     size_t park_bytes(int s, int npos) {
         size_t b = 0;
@@ -3778,11 +3834,35 @@ struct Engine {
         return b;
     }
     // parked conversation i into slot s (slot 0 in two tiers: its host rows, and an empty cache)
-    void unpark(int i, int s) {
+    // (23 Dec) from its file when it is on disk only: false when that does not read back right, and the slot then holds nothing of use
+    bool unpark(int i, int s) {
         Parked& p = park[(size_t) i];
         const int npos = (int) p.toks.size();
         if (npos > scap(s)) throw std::runtime_error("q4e: a parked conversation longer than the slot");
         sync();
+        if (!p.ram) {
+            struct To {
+                uint8_t* d;
+                bool host;
+            };
+            std::vector<To> to[2];
+            int dev[2] = {};
+            for (auto& kc : k) {
+                dev[kc.c] = kc.dev;
+                each_slot_buf(kc, s, npos, [&](void* d, size_t, bool, bool host) { to[kc.c].push_back({(uint8_t*) d, host}); });
+            }
+            const double t0 = disk_now();
+            if (!disk.read(p, [&](int c, size_t b, size_t off, const uint8_t* q, size_t n) {
+                    const To& t = to[c][b];
+                    if (t.host) std::memcpy(t.d + off, q, n);
+                    else {
+                        CK(cudaSetDevice(dev[c]));
+                        CK(cudaMemcpy(t.d + off, q, n, cudaMemcpyHostToDevice));
+                    }
+                }))
+                return false;
+            std::fprintf(stderr, "q4e: parked conversation of %d tokens back from disk in %.2f s\n", npos, disk_now() - t0);
+        } else
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
             size_t o = 0;
@@ -3799,7 +3879,34 @@ struct Engine {
         slot_hist(s) = p.toks;
         set_slot_images(s, p.geo);
         if (s == 0) adopted();
-        p.used = ++park_clock;
+        std::lock_guard<std::mutex> g(disk.mu);
+        p.used = ++park_clock, p.t = disk_now(), p.stale = false;
+        return true;
+    }
+    // Q4E_PARK_DISK=dir: the parked conversations' second level (q4e_disk.hpp), at most Q4E_PARK_DISK_GB (60) of files; one left
+    // unused for Q4E_PARK_DISK_IDLE seconds (20) is copied there even with room in the pool, so a restart finds it
+    void disk_open(const std::string& model) {
+        const char* d = std::getenv("Q4E_PARK_DISK");
+        if (!d || !*d || !park_cap() || k[0].slots.empty()) return;
+        std::vector<BufSpec> sp;
+        std::vector<size_t> n5;
+        each_slot_buf(k[0], 0, 5, [&](void*, size_t n, bool, bool) { n5.push_back(n); });
+        each_slot_buf(k[0], 0, 4, [&](void*, size_t n, bool state, bool) {
+            BufSpec b;
+            if (state) b.fixed = n;
+            else if (n5[sp.size()] > n) b.per1 = n / 4;
+            else b.per4 = n;
+            sp.push_back(b);
+        });
+        struct stat st {};
+        ::stat(model.c_str(), &st);
+        std::string fp = "q4e-park-1 model " + model.substr(model.find_last_of('/') + 1) + " " + std::to_string((long long) st.st_size) + " ctx " +
+                         std::to_string(MAXPOS) + " kvs " + std::to_string(KVS) + " cards 2 bufs";
+        for (const BufSpec& b : sp) fp += " " + std::to_string(b.per1) + "/" + std::to_string(b.per4) + "/" + std::to_string(b.fixed);
+        const char* gb = std::getenv("Q4E_PARK_DISK_GB");
+        const char* id = std::getenv("Q4E_PARK_DISK_IDLE");
+        if (id) disk.idle_s = std::atof(id);
+        disk.open(d, (size_t) ((gb ? std::atof(gb) : 60) * 1e9), sp, MAXPOS, fp, &park, park_cap(), &park_used, &park_clock);
     }
     // ---- a parked conversation into slot 0 in place of slot 0's own (17 Dec 2026, Q4E_PARK_SWAP=0: off). Three Hermes agents at
     // 330-390k tokens each and a pool of 12000 MiB a card: two parked conversations fit, and slot 0 holds the third. But slot 0's
@@ -3813,12 +3920,12 @@ struct Engine {
     bool park_swap(int i) {
         static const bool on = [] { const char* e = std::getenv("Q4E_PARK_SWAP"); return !(e && std::string(e) == "0"); }();
         static const int pmin = std::getenv("Q4E_PARK_MIN") ? std::atoi(std::getenv("Q4E_PARK_MIN")) : 256;
-        if (!on || !kv_tier || !park_cap() || i < 0 || i >= (int) park.size() || park[(size_t) i].pin) return false;
+        if (!on || !kv_tier || !park_cap() || i < 0 || i >= (int) park.size() || park[(size_t) i].pin || !park[(size_t) i].ram) return false;
         const std::vector<int> h = slot_hist(0);
         const int na = (int) h.size(), nb = (int) park[(size_t) i].toks.size();
         if (na < pmin || (long) na + nb > MAXPOS) return false;
         for (const Parked& q : park)
-            if (q.toks == h) return false;   // parked already: park_slot makes no room
+            if (q.ram && q.toks == h) return false;   // parked already: park_slot makes no room
         const size_t need = park_bytes(0, na);
         if (need > park_cap()) return false;
         // what the usual parking frees without throwing out another conversation: the free room and the older forms of this one
@@ -3826,7 +3933,7 @@ struct Engine {
         size_t room = park_cap() - park_used;
         for (size_t j = 0; j < park.size(); ++j) {
             const Parked& q = park[j];
-            if ((int) j == i || q.pin || q.prompt) continue;
+            if ((int) j == i || q.pin || q.prompt || !q.ram) continue;
             const size_t m = std::min(q.toks.size(), h.size());
             const size_t c = (size_t) (std::mismatch(q.toks.begin(), q.toks.begin() + (long) m, h.begin()).first - q.toks.begin());
             if (c * 10 >= q.toks.size() * 9) room += q.bytes;
@@ -3858,6 +3965,11 @@ struct Engine {
             }
             cardb[kc.c].resize(cb);
         }
+        {   // (23 Dec) not while the disk's thread copies it
+            std::lock_guard<std::mutex> g(disk.mu);
+            if (park[(size_t) i].wr) return false;
+            park[(size_t) i].pin = true;
+        }
         Parked p = park[(size_t) i];
         // 1. i's bytes out of the pool: host rows to the far end of their arrays, card parts to cardb (a thread a card)
         auto stage = [&](int c) {
@@ -3874,8 +3986,13 @@ struct Engine {
             t1.join();
         }
         // 2. i out of the pool, slot 0's conversation parked in the room
-        park_used -= p.bytes;
-        park.erase(park.begin() + i);
+        {
+            std::lock_guard<std::mutex> g(disk.mu);
+            Parked& q = park[(size_t) i];
+            park_used -= p.bytes;
+            if (DiskPark::clean(q)) q.bytes = 0, q.off = 0, q.h[0] = q.h[1] = nullptr, q.ram = false, q.pin = false;   // its copy on disk stays
+            else park.erase(park.begin() + i);
+        }
         park_slot(0);
         // 3. i's rows to the start of slot 0's arrays (memmove: the two can overlap), its card parts to the cards
         auto place = [&](int c) {
@@ -4819,10 +4936,10 @@ class Served : public ServeEngine {
         en.park_slot(k);
         int plen = 0;
         const int pi = en.park_find(mine.data(), h, plen);
-        if (pi < 0 || plen != h) return 0;   // (not parked: the host pool has no room for it)
+        if (pi < 0 || plen != h || !en.park[(size_t) pi].ram) return 0;   // (not parked: the host pool has no room for it)
         const int q = owner[0];
         move_engine(0, k);   // owner[k] = q
-        en.unpark(pi, 0);    // (adopted)
+        if (!en.unpark(pi, 0)) throw std::runtime_error("q4e serve: a parked conversation did not come back");   // (adopted)
         owner[0] = p, es[p] = 0;
         pend.on = false;
         d0 = -1;
@@ -4861,7 +4978,7 @@ class Served : public ServeEngine {
             if (c == (int) h.size() && c <= n - 1 && c > bl + 64) best = k, bl = c;
         }
         int plen = 0;
-        int pi = en.park_find(ids, n - 1, plen);
+        int pi = en.park_find(ids, n - 1, plen, std::max(keep, bl));
         bool from_park = pi >= 0 && plen > (best >= 0 ? bl : keep + 64);
         if (best < 0 && !from_park) {
             if (own < (int) en.hist.size()) en.park_slot(0, false, soft);   // the read keeps only the shared start of slot 0's conversation
@@ -4877,14 +4994,17 @@ class Served : public ServeEngine {
                 if (from_park) en.park_touch(pi);
                 en.park_slot(0, false, soft);
                 if (from_park) {
-                    pi = en.park_find(ids, n - 1, plen);
+                    pi = en.park_find(ids, n - 1, plen, std::max(keep, bl));
                     from_park = pi >= 0 && plen > (best >= 0 ? bl : keep + 64);
                     if (best < 0 && !from_park) return;
                 }
             }
         }
         if (from_park) {
-            if (!swapped) en.unpark(pi, 0);
+            if (!swapped && !en.unpark(pi, 0)) {   // its file is damaged: slot 0 empty, the prompt read whole
+                en.reset();
+                plen = 0;
+            }
             best = -1, bl = plen;
         } else {
             en.copy_slot(best, 0, (int) en.slot_hist(best).size());
@@ -4916,8 +5036,7 @@ class Served : public ServeEngine {
             if (pi >= 0) en.park_touch(pi);
             en.park_slot(k);   // its conversation, before the read writes over it
             pi = en.park_find(ids, n - 1, plen);   // the parking moves the parked conversations' indices
-            if (pi >= 0 && plen <= cap(k)) en.unpark(pi, k);
-            else en.reset_slot(k);
+            if (!(pi >= 0 && plen <= cap(k) && en.unpark(pi, k))) en.reset_slot(k);
         }
         en.set_slot_images(k, pimg);
         struct Rows {
@@ -4971,7 +5090,7 @@ class Served : public ServeEngine {
             const int i = en.park_exact(mine);
             if (i < 0) throw std::runtime_error("q4e serve: slot 0's decoding conversation, parked for a read, is gone from the parked ones");
             en.park_pin(i, false);
-            en.unpark(i, 0);   // (adopted)
+            if (!en.unpark(i, 0)) throw std::runtime_error("q4e serve: a parked conversation did not come back");   // (adopted)
             owner[0] = q, es[q] = 0;
             pend.on = false;
             d0 = -1;
@@ -5683,6 +5802,7 @@ int serve_main(int argc, char** argv) {
             CK(cudaSetDevice(kc.dev));
             en.park_pool[kc.c] = (uint8_t*) host_alloc(Engine::park_cap(), cudaHostAllocPortable);
         }
+    en.disk_open(a.model);
     {   // (13 Dec, issue #56) what the cards really have left once everything is in: the slots' graphs and the parked pool come after
         // the lines above (on two P100 they took ~150-200 MB a card), and a request needs a little at first use
         size_t fr = SIZE_MAX;
