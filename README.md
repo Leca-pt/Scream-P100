@@ -10,13 +10,13 @@ an 8-bit K/V cache, four equal conversation slots (4 × 256K with 64 GB of RAM),
 > All the credit for the engine goes to [Megla123](https://github.com/Megla123) and the upstream project. This fork only adds
 > the three changes below, on top of upstream commit [`64a73ef`](https://github.com/Megla123/Scream-P100/commit/64a73ef) plus
 > some of its later `q4e` work: parking by swap, parks that never cost another conversation (17 Dec 2026), the reader in less
-> memory and sampled picks on the cards (22 Dec). `Q4E_PF_QSA2` is left out: it reads f16 rows, so it does not work with KV8. Upstream's own README follows further down.
+> memory, sampled picks on the cards (22 Dec) and the faster product for reading, `k_gemm3` (23 Dec). `Q4E_PF_QSA2` is left out: it reads f16 rows, so it does not work with KV8. Upstream's own README follows further down.
 
 ## 🔀 Branches
 
 | Branch | What it is | Status |
 |---|---|---|
-| **`slots`** (default) | `kv8-next` + equal slots + upstream's 17-22 Dec work + conversations on disk | ✅ in production |
+| **`slots`** (default) | `kv8-next` + equal slots + upstream's 17-23 Dec work + conversations on disk | ✅ in production |
 | `kv8-next` | upstream `64a73ef` + KV8 | base of the other two |
 | `kv4v` | `kv8-next` + K as q8_0 and V as q4_0 | 🧪 experimental, answers change |
 | `main` | upstream, untouched | |
@@ -55,14 +55,14 @@ waiting for slot 0. Without the variable the engine runs exactly as upstream.
 **3. Parked conversations on disk: `Q4E_PARK_DISK=/some/dir`** (run-time switch, new on 23 Dec 2026)
 
 Upstream keeps the conversations it is not reading in a pool of page-locked RAM. When the pool is full, the oldest is thrown out
-and its next turn is read again from the start: almost two minutes at 200K tokens. With `Q4E_PARK_DISK` it goes to a file
+and its next turn is read again from the start: well over a minute and a half at 200K tokens. With `Q4E_PARK_DISK` it goes to a file
 instead, and comes back from there straight into a slot.
 
 ```
  slot  ──parked──▶  RAM pool  ──copied in the background──▶  SSD
    ▲                   │                                      │
    └──── ~1 s ─────────┘                                      │
-   └──── ~7 s at 200K tokens (SATA SSD, ~500 MB/s) ───────────┘      read again: ~113 s
+   └──── ~7 s at 200K tokens (SATA SSD, ~500 MB/s) ───────────┘      read again: ~100 s
 ```
 
 - A thread writes the files while the engine works, and only what is new: a longer turn of the same conversation adds its new
@@ -71,6 +71,7 @@ instead, and comes back from there straight into a slot.
   usual, so it never answers from bad data.
 - The files are found again after a restart. (A conversation still sitting in a slot when the engine stops is not saved.)
 - The other conversations wait while one comes back from the disk.
+- When the disk itself runs short of space, the oldest files go before `Q4E_PARK_DISK_GB` is reached. Leave it room.
 - **The files hold the conversations' tokens, not encrypted.** The directory is made `0700`; do not put it on a network share.
 
 The code is in [`q4e_disk.hpp`](engine-q4e/src/q4e_disk.hpp), and
@@ -91,6 +92,19 @@ UD-Q4_K_XL, cards at 165 W.
 
 Sixteen answers at temperature 0 against the RAM-only engine, with a pool of 1000 MiB a card and a restart in the middle: 14 the
 same, character for character. In the other two the RAM-only engine had lost its restart point and went on from an earlier one.
+
+**Reading with upstream's `k_gemm3`** (23 Dec 2026, KV8, 4 × 256K, 165 W a card, one run each, tok/s from the engine's log):
+
+| Prompt | Before | `k_gemm3` | `k_gemm3` + `Q4E_PF_CHUNK=4096` |
+|---|---:|---:|---:|
+| 41,621 tokens | 1,918 | 2,013 | **2,147** |
+| 125,047 tokens | 1,840 | 1,937 | **2,078** |
+| 230,139 tokens | 1,753 | 1,855 | **1,986** |
+| 4 prompts of ~54K at once, with their answers | 129.0 s | 121.4 s | **115.0 s** |
+| Sampled writing | 120 | 120 | 121 |
+
+The answers are not bit for bit the old ones (upstream says so too). 300 codes over fifteen reads of seven documents of 43K-230K tokens, a hard
+test with near-identical lines and thinking off: 224 came back right before, 232 with `k_gemm3`.
 
 **4 × 256K against 4 × 128K:** the same writing speed up to ~100K tokens of conversation (107-125 tok/s); 88-110 tok/s at 247K.
 
@@ -113,7 +127,7 @@ The startup log shows the split: `Q4E_SLOT_TIER: 4 slots of 131072 positions, ea
 ```bash
 git clone -b slots https://github.com/Leca-pt/Scream-P100.git
 cd Scream-P100
-KV8=1 SLOTS=1 bash engine-q4e/build.sh      # -> engine-q4e/build-slots/q4e (6-10 minutes)
+KV8=1 SLOTS=1 bash engine-q4e/build.sh      # -> engine-q4e/build-slots/q4e (12-20 minutes the first time)
 ```
 
 The run config is [`profile/qwen4-35b-q4e-kv8-slots-4x128k.template.json`](profile/qwen4-35b-q4e-kv8-slots-4x128k.template.json):
@@ -139,6 +153,8 @@ With 64 GB of RAM and an SSD, use
 | `Q4E_PARK_DISK_IDLE` | not set (`20`) | seconds after which an unused parked conversation is written even with room in the pool |
 | `Q4E_PARK_MIB` | `4000` | the RAM pool a card; two conversations of 200K tokens |
 | `Q4E_PARK_PROMPT_MAX` | `262144` | prompts of any length can be asked again or edited without a full read |
+| `Q4E_PF_CHUNK` | `4096` | the reader's chunk: ~7 % faster than 2048 for 0.25 GB more a card |
+| `Q4E_READ_SLICE_MS` | `0` | the writing conversations get a turn after every chunk of a read (with 4096: 27-28 tok/s meanwhile, against 13 with the default 1500); the longest pause is ~4 s, with chunks of 2048 it is 2-3 s |
 
 Fill it in with upstream's `profile/fill_profile.py` (`--template` with the file above), as in upstream's Quick start below.
 
