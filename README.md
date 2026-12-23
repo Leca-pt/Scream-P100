@@ -1,22 +1,22 @@
 <div align="center">
 
-# 😱 Scream P100 · KV8 + equal slots (fork)
+# 😱 Scream P100 · KV8 + equal slots + conversations on disk (fork)
 
-**A fork of [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) with two changes to the `q4e` engine:
-an 8-bit K/V cache and four equal 128K conversation slots. This is the `slots` branch, the one running on my home server.**
+**A fork of [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) with three changes to the `q4e` engine:
+an 8-bit K/V cache, four equal conversation slots (4 × 256K with 64 GB of RAM), and parked conversations on an SSD. This is the `slots` branch, the one running on my home server.**
 
 </div>
 
 > All the credit for the engine goes to [Megla123](https://github.com/Megla123) and the upstream project. This fork only adds
-> the two changes below, on top of upstream commit [`64a73ef`](https://github.com/Megla123/Scream-P100/commit/64a73ef).
-> Upstream has moved on since then (e.g. `Q4E_PF_QSA2` and `Q4E_READ_POWER`, 16-17 Dec 2026), so this is kept as a fork
-> rather than a pull request. Upstream's own README follows further down.
+> the three changes below, on top of upstream commit [`64a73ef`](https://github.com/Megla123/Scream-P100/commit/64a73ef) plus
+> some of its later `q4e` work: parking by swap, parks that never cost another conversation (17 Dec 2026), the reader in less
+> memory and sampled picks on the cards (22 Dec). `Q4E_PF_QSA2` is left out: it reads f16 rows, so it does not work with KV8. Upstream's own README follows further down.
 
 ## 🔀 Branches
 
 | Branch | What it is | Status |
 |---|---|---|
-| **`slots`** (default) | `kv8-next` + equal slots | ✅ in production |
+| **`slots`** (default) | `kv8-next` + equal slots + upstream's 17-22 Dec work + conversations on disk | ✅ in production |
 | `kv8-next` | upstream `64a73ef` + KV8 | base of the other two |
 | `kv4v` | `kv8-next` + K as q8_0 and V as q4_0 | 🧪 experimental, answers change |
 | `main` | upstream, untouched | |
@@ -26,7 +26,7 @@ upstream 64a73ef ── kv8-next ─┬── slots   ← production
                               └── kv4v    (experimental)
 ```
 
-## 🔧 The two changes
+## 🔧 The three changes
 
 **1. KV8: the K/V cache as q8_0** (build option `KV8=1`)
 
@@ -52,10 +52,49 @@ of every slot.
 Four agents (opencode subagents, for example) can now each work with a long context in parallel, instead of the long ones
 waiting for slot 0. Without the variable the engine runs exactly as upstream.
 
+**3. Parked conversations on disk: `Q4E_PARK_DISK=/some/dir`** (run-time switch, new on 23 Dec 2026)
+
+Upstream keeps the conversations it is not reading in a pool of page-locked RAM. When the pool is full, the oldest is thrown out
+and its next turn is read again from the start: almost two minutes at 200K tokens. With `Q4E_PARK_DISK` it goes to a file
+instead, and comes back from there straight into a slot.
+
+```
+ slot  ──parked──▶  RAM pool  ──copied in the background──▶  SSD
+   ▲                   │                                      │
+   └──── ~1 s ─────────┘                                      │
+   └──── ~7 s at 200K tokens (SATA SSD, ~500 MB/s) ───────────┘      read again: ~113 s
+```
+
+- A thread writes the files while the engine works, and only what is new: a longer turn of the same conversation adds its new
+  rows and ~66 MB of states.
+- Every block and every state has a checksum, checked when it is read back. A damaged file is dropped and the prompt is read as
+  usual, so it never answers from bad data.
+- The files are found again after a restart. (A conversation still sitting in a slot when the engine stops is not saved.)
+- The other conversations wait while one comes back from the disk.
+- **The files hold the conversations' tokens, not encrypted.** The directory is made `0700`; do not put it on a network share.
+
+The code is in [`q4e_disk.hpp`](engine-q4e/src/q4e_disk.hpp), and
+[`q4e_disk_test.cpp`](engine-q4e/src/q4e_disk_test.cpp) tests it without any GPU.
+
 ## 📊 Measured on my setup
 
-2× Tesla P100 16 GB, X99 board, Xeon E5-2673 v3, 32 GB DDR3, Proxmox (the engine in an LXC). Qwen4-35B-A3B UD-Q4_K_XL,
-cards at 165 W.
+2× Tesla P100 16 GB, X99 board, Xeon E5-2673 v3, 64 GB DDR3, a SATA SSD, Proxmox (the engine in an LXC). Qwen4-35B-A3B
+UD-Q4_K_XL, cards at 165 W.
+
+**Four conversations of ~200K tokens at once, 4 × 256K slots** (23 Dec 2026, one run each):
+
+| | RAM only, 6000 MiB a card | With the SSD, 4000 MiB a card |
+|---|---:|---:|
+| The next turn of all four | 257 s | **54 s** |
+| The turn after that | 387 s | **27 s** |
+| Conversations kept | 1-2 of 4 | **4 of 4** |
+
+Sixteen answers at temperature 0 against the RAM-only engine, with a pool of 1000 MiB a card and a restart in the middle: 14 the
+same, character for character. In the other two the RAM-only engine had lost its restart point and went on from an earlier one.
+
+**4 × 256K against 4 × 128K:** the same writing speed up to ~100K tokens of conversation (107-125 tok/s); 88-110 tok/s at 247K.
+
+**The equal slots, when they came in** (16 Dec 2026, with 32 GB of RAM):
 
 | | Before (KV8, 256K + 3 × 32K) | Now (KV8, 4 × 128K equal slots) |
 |---|---:|---:|
@@ -67,7 +106,7 @@ cards at 165 W.
 | 4 × ~58K conversations | 3 of 4 do not fit beside slot 0 | all 4 at once, answers bit-for-bit the same as alone |
 | Needle tests at 30K / 60K / 100K | 6/6 | 6/6 |
 
-The startup log shows the split: `Q4E_SLOT_TIER: 4 slots of 131072 positions, each a cache of 43328`.
+The startup log shows the split: `Q4E_SLOT_TIER: 4 slots of 131072 positions, each a cache of 43328` (27648 with 262144).
 
 ## 🚀 Build and run
 
@@ -89,11 +128,22 @@ upstream's q4e four-chat template with the build-slots engine, `--max-context 13
 | `Q4E_PARK_MIB` | `2000` | pool for parked conversations a card; raise it with more RAM |
 | `Q4E_PF_HCSPLIT`, `Q4E_PF_TSKIP`, `Q4E_PF_GDNSIDE`, `Q4E_SELR` | as upstream | |
 
+With 64 GB of RAM and an SSD, use
+[`profile/qwen4-35b-q4e-kv8-slots-4x256k-disk.template.json`](profile/qwen4-35b-q4e-kv8-slots-4x256k-disk.template.json). It has
+`--max-context` and `Q4E_SLOT_CTX` at `262144`, and:
+
+| Variable | Value | Why |
+|---|---|---|
+| `Q4E_PARK_DISK` | `/var/lib/q4e-park` | the files' directory; not set: no disk, as upstream |
+| `Q4E_PARK_DISK_GB` | `50` | the most the files may take; the longest unused go first (default 60) |
+| `Q4E_PARK_DISK_IDLE` | not set (`20`) | seconds after which an unused parked conversation is written even with room in the pool |
+| `Q4E_PARK_MIB` | `4000` | the RAM pool a card; two conversations of 200K tokens |
+| `Q4E_PARK_PROMPT_MAX` | `262144` | prompts of any length can be asked again or edited without a full read |
+
 Fill it in with upstream's `profile/fill_profile.py` (`--template` with the file above), as in upstream's Quick start below.
 
-**RAM.** Each slot keeps its 128K positions in host RAM. With 32 GB in total the LXC runs with 28 GB. With 64 GB you can
-raise `Q4E_PARK_MIB` (so more conversations stay parked instead of being read again) or go to 4 × 256K
-(`--max-context` and `Q4E_SLOT_CTX` at `262144`).
+**RAM.** Each slot keeps all of its positions in host RAM, ~2.5 GB per 128K. The LXC runs 4 × 128K in 28 GB (with
+`Q4E_PARK_MIB=2000`) and 4 × 256K with the disk in 42 GB.
 
 ## 📜 License
 
