@@ -4066,7 +4066,7 @@ struct Engine {
     void capture_multi() {
         Acc acc{t_cap, n_cap};
         for (int m = 0; m < 2; ++m) {
-            if (m && !k[0].dout.d) break;   // no drafter
+            if (m && !k[0].dout.d && !k[0].dout.q8) break;   // no drafter (its head: rows of Q6_K, or Q8_0 as in UD-Q4_K_M and UD-Q5_K_XL)
             for (int T = 1; T <= TS; ++T) {
                 s_T = T, s_multi = 1, s_long = true, s_mpos = m;
                 for (auto& kc : k) {
