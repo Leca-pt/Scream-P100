@@ -10,7 +10,7 @@ Registers are only taken from the pool ptxas itself used for such values in the 
 # 26 Dec 2026: HFMA2 and HADD2 do not read their sources at issue. On the P100 they carry barriers (a read and a write one in the control word) and
 # may read a source many cycles later. The first version took a register as free one instruction after its last reader, so a new value could
 # overwrite a source still to be read: other bits or NaN, depending on the timing. Now a register is free only from the instruction on that waits
-# for its last reader's barrier (the last reader itself may write it), ptxas's own registers have to pass the same rule, and sassfix_hazards.py
+# for its last reader's barrier (the last reader itself may write it), a register that ptxas itself uses against that rule is left alone, and sassfix_hazards.py
 # checks the result once more on its own. A stretch that cannot be proven stays as ptxas made it. The key of the plan cache is new: old plans are not used.
 import collections
 import hashlib
@@ -366,12 +366,13 @@ def fix(ins, verbose=True, alu=False, seed=1):
         def fits(wb, x):
             return wb["a"] >= first[x] and all(clear(wb["b"], wb["last"], s) or clear(e, last, wb["a"]) for s, e, last in taken[x])
 
-        for x in pool:   # the rule against ptxas's own registers: whatever it does must be allowed, else the rule is wrong for this code
+        for x in list(pool):   # the rule against ptxas's own registers. ptxas knows more than the rule (it writes a load's address register again before the
+            # load's barrier): such a register is left alone, its values stay in it and no other one comes in
             v = sorted((q["a"], q["b"], q["last"] or -9) for q in at_reg[x])
             if any(not clear(p[1], p[2], q[0]) for p, q in zip(v, v[1:])) or not all(fits(q, x) for q in at_reg[x]):
-                w1 = [(ks[p[0]], p[1], ks[q[0]]) for p, q in zip(v, v[1:]) if not clear(p[1], p[2], q[0])][:2]
-                w2 = [(ks[q["a"]], q["b"], [(s, e, l) for s, e, l in taken[x] if not (clear(q["b"], q["last"], s) or clear(e, l, q["a"]))][:2]) for q in at_reg[x] if not fits(q, x)][:2]
-                raise Unsafe(f"ptxas's own R{x} breaks the rule in the stretch at {ins[ks[0]]['at']:#x} (from instruction {ks[0]}): two values {w1}, value and other use {w2}")
+                pool.remove(x)
+                for q in at_reg[x]:
+                    q["pin"] = True
 
         def chain(wb, x):   # the values to move between wb's register and x, or None
             r, comp, todo = wb["x"], {id(wb): wb}, [wb]
@@ -486,7 +487,7 @@ def main():
     for name, ins in fs.items():
         if not any(w in name for w in want) or sum(i["txt"].startswith("HFMA2") for i in ins) < 100:
             continue
-        key = hashlib.sha1(b"10" + b"".join(i["hex"].to_bytes(8, "little") + i["ctl"].to_bytes(3, "little") for i in ins)).hexdigest()
+        key = hashlib.sha1(b"11" + b"".join(i["hex"].to_bytes(8, "little") + i["ctl"].to_bytes(3, "little") for i in ins)).hexdigest()
         cf = os.path.join(cache, key + ".json") if cache else None
         if cf and os.path.exists(cf):
             j = json.load(open(cf))
