@@ -94,15 +94,15 @@ UD-Q4_K_XL, cards at 165 W.
 
 | | Before | Now |
 |---|---:|---:|
-| One chat, eight short prompts | 122-176 | **222-345** |
-| Writing after a 20,584 / 46,166-token read | 146 / 128 | **239 / 210** |
+| One chat, eight short prompts | 139-176 | **222-345** |
+| Writing after a 20,584 / 46,166-token read | 147 / 129 | **239 / 210** |
 | Writing at 191K tokens of conversation | 133 | **221** |
 | Four chats at once, each | 63-85 | **82-114** |
 | Reading 46,166 tokens | 22.1 s | 22.0 s |
 | Six conversations of 40K-193K tokens, reads and writes mixed, 23 requests | 488 s | **462 s** |
 
 All 15 replies of the short test are the ones the engine before gave, to the last character. In the test with six conversations both engines
-found 20 of 20 codes hidden in the texts, with 15-16 returns from the disk, and 20 of 23 replies were the same.
+found 20 of 20 codes hidden in the texts, with 15-16 returns from the disk, and 21 of 23 replies were the same (that test ran with `--lookup 7`).
 
 **Four conversations of ~200K tokens at once, 4 × 256K slots** (23 Dec 2026, one run each):
 
