@@ -10,7 +10,7 @@ an 8-bit K/V cache, four equal conversation slots (4 × 256K with 64 GB of RAM),
 > All the credit for the engine goes to [Megla123](https://github.com/Megla123) and the upstream project. This fork only adds
 > the three changes below, on top of upstream commit [`64a73ef`](https://github.com/Megla123/Scream-P100/commit/64a73ef) plus
 > some of its later `q4e` work: parking by swap, parks that never cost another conversation (17 Dec 2026), the reader in less
-> memory, sampled picks on the cards (22 Dec) and the faster product for reading, `k_gemm3` (23 Dec). `Q4E_PF_QSA2` is left out: it reads f16 rows, so it does not work with KV8. Upstream's own README follows further down.
+> memory, sampled picks on the cards (22 Dec), the faster product for reading, `k_gemm3` (23 Dec), and the writing kernels of Junk GPU Lab's 404 Engine (30 Dec). `Q4E_PF_QSA2` is left out: it reads f16 rows, so it does not work with KV8. Upstream's own README follows further down.
 
 ## 🔀 Branches
 
@@ -77,10 +77,32 @@ instead, and comes back from there straight into a slot.
 The code is in [`q4e_disk.hpp`](engine-q4e/src/q4e_disk.hpp), and
 [`q4e_disk_test.cpp`](engine-q4e/src/q4e_disk_test.cpp) tests it without any GPU.
 
+**Since 30 Dec 2026: the writing kernels of 404 Engine**
+
+The writing kernels are **[Junk GPU Lab's 404 Engine](https://github.com/junkgpulab/404-engine)** (MIT, [paper](https://zenodo.org/records/25764960)),
+by way of upstream's commit [`a375877`](https://github.com/Megla123/Scream-P100/commit/a375877). Thank you both! Here they run with KV8, the
+four equal slots and the conversations on disk. Upstream's parking in shared pieces is not taken: the disk needs its own.
+They are switched on in the config (`Q4E_ON`, `Q4E_COUPLE`, `Q4E_DRAFT_RATE`, `--spec 7`, `--lookup 4`; see
+[the profile](profile/qwen4-35b-q4e-kv8-slots-4x256k-disk.template.json)); without these the engine is meant to write with its kernels from before.
+
 ## 📊 Measured on my setup
 
 2× Tesla P100 16 GB, X99 board, Xeon E5-2673 v3, 64 GB DDR3, a SATA SSD, Proxmox (the engine in an LXC). Qwen4-35B-A3B
 UD-Q4_K_XL, cards at 165 W.
+
+**With the writing kernels of 404 Engine** (30 Dec 2026, KV8, 4 × 256K, disk on, 165 W a card, temperature 0, tok/s, one run each):
+
+| | Before | Now |
+|---|---:|---:|
+| One chat, eight short prompts | 122-176 | **222-345** |
+| Writing after a 20,584 / 46,166-token read | 146 / 128 | **239 / 210** |
+| Writing at 191K tokens of conversation | 133 | **221** |
+| Four chats at once, each | 63-85 | **82-114** |
+| Reading 46,166 tokens | 22.1 s | 22.0 s |
+| Six conversations of 40K-193K tokens, reads and writes mixed, 23 requests | 488 s | **462 s** |
+
+All 15 replies of the short test are the ones the engine before gave, to the last character. In the test with six conversations both engines
+found 20 of 20 codes hidden in the texts, with 15-16 returns from the disk, and 20 of 23 replies were the same.
 
 **Four conversations of ~200K tokens at once, 4 × 256K slots** (23 Dec 2026, one run each):
 

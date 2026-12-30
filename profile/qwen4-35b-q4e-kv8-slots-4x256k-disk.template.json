@@ -27,9 +27,9 @@
   "--max-context",
   "262144",
   "--spec",
-  "2",
+  "7",
   "--lookup",
-  "15",
+  "4",
   "--conversation-cache-mib",
   "0",
   "--batch",
@@ -50,6 +50,9 @@
   "Q4E_PARK_MIB": "4000",
   "Q4E_PARK_PROMPT_MAX": "262144",
   "Q4E_PARK_DISK": "/var/lib/q4e-park",
-  "Q4E_PARK_DISK_GB": "50"
+  "Q4E_PARK_DISK_GB": "50",
+  "Q4E_ON": "qhead,rec,att1,joint,gdns,leap,leapflow@1-5,mix5,moez,solo,ehw,khead,dhead,kdense,kple,i2f@2-8,routerw,ehtwo,couple",
+  "Q4E_COUPLE": "1",
+  "Q4E_DRAFT_RATE": "1"
  }
 }
