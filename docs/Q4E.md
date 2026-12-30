@@ -22,6 +22,20 @@ line protocol, so the OpenAI and Anthropic APIs, tool calls, streaming, reasonin
 `strata-split-2`'s build for Qwen4-35B-A3B stays in this repository ([docs/QWEN4-35B.md](QWEN4-35B.md),
 `setup.sh --engine split`): it writes a little faster right after a long read (129 against 133 tok/s) and at 137k (124 against 116).
 
+## The writing kernels of 404 Engine (30 Dec 2026)
+
+> **With thanks to Junk GPU Lab.** The writing kernels come from their [404 Engine](https://github.com/junkgpulab/404-engine)
+> ([paper](https://zenodo.org/records/25764960), MIT), by way of Scream-P100's commit `a375877`, which made them run with several chats,
+> pictures and long contexts. Every file in `engine-q4e/src` and `engine-q4e/bench` that names 404 Engine in its first line is theirs
+> ([what is whose](../NOTICE.md)).
+
+This fork takes the kernels only. The K/V cache as q8_0 (`KV8=1`), the equal slots (`Q4E_SLOT_TIER=1`) and the conversations on disk
+(`Q4E_PARK_DISK`) stay as they were; upstream's parking in shared pieces is not here. `att1` and `lqsa` read f16 K/V rows on the cards only and
+stay off in a KV8 build (with K/V in two tiers they are off upstream too).
+
+They are off until the config asks for them: `Q4E_ON=qhead,rec,joint,gdns,leap,leapflow@1-5,mix5,moez,solo,ehw,khead,dhead,kdense,kple,i2f@2-8,routerw,ehtwo,couple`,
+`Q4E_COUPLE=1`, `Q4E_DRAFT_RATE=1`, `--spec 7`, `--lookup 7`. Without these the engine writes with its kernels from before. For two P100 with UD-Q4_K_XL.
+
 ## Numbers (8 Dec 2026, 125 W a card)
 
 Through Strata's server, the 768k configs `setup.sh` writes, temperature 0, started under `numactl --interleave=all` (see
