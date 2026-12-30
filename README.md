@@ -1,11 +1,36 @@
 <div align="center">
 
-# 😱 Scream P100 · KV8 + equal slots + conversations on disk (fork)
+# 😱 Scream P100 · four agents with 256K tokens each (fork)
 
-**A fork of [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) with three changes to the `q4e` engine:
-an 8-bit K/V cache, four equal conversation slots (4 × 256K with 64 GB of RAM), and parked conversations on an SSD. This is the `slots` branch, the one running on my home server.**
+**A fork of [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) made for agentic work: Qwen4-35B-A3B on two Tesla P100 from 2016,
+with four conversations at once and 256K tokens of context for every one of them. This is the `slots` branch, the one running on my home server.**
+
+**4 × 256K** context · **222-345 tok/s** one chat · **410 tok/s** four chats together · **64 GB** of RAM
 
 </div>
+
+## 🤖 Why this fork: 4 × 256K for real agentic work
+
+A coding agent does not work alone. It starts subagents, and each one fills its context with files, tool output and its own steps.
+What counts then is not one very long conversation, but **several long ones at the same time**.
+
+![Context for each of four conversations. Upstream's four-chat config: 768K, 32K, 8K and 8K. This fork: 256K for each](docs/fork-4x256k.svg)
+
+| | Upstream's four-chat config | **This fork** |
+|---|---|---|
+| Context of the four conversations | 768K + 32K + 8K + 8K | **256K + 256K + 256K + 256K** |
+| Made for | one very long conversation with short ones beside it | **four agents, all with long contexts** |
+| K/V cache | f16, 512 bytes a row | **q8_0, 272 bytes a row** |
+| Conversations that do not fit in RAM | the oldest is dropped and read again from the start | **on the SSD, back in ~7 s at 200K tokens** |
+| After a restart | parked conversations are gone | **found again on the SSD** |
+| One conversation above 256K | **yes, up to 768K** | no, with this profile |
+| Fastest reading and writing | **a little faster** ([numbers](#the-same-machine-upstreams-engine-beside-this-one)) | |
+
+Since 29 Dec upstream can keep its extra slots in host RAM too, so larger ones are possible there. What makes four of 256K fit in 64 GB here is the
+three changes together: rows of half the size, card memory split evenly between the slots, and an SSD behind the RAM.
+
+**Tested as agents use it** (30 Dec 2026): six conversations of 40K to 193K tokens in four slots, reading and writing mixed, 23 requests, with codes
+hidden in the texts to see whether anything gets lost or mixed up. **20 of 20 codes came back right, no errors, 15 returns from the disk.**
 
 > All the credit for the engine goes to [Megla123](https://github.com/Megla123) and the upstream project. This fork only adds
 > the three changes below, on top of upstream commit [`64a73ef`](https://github.com/Megla123/Scream-P100/commit/64a73ef) plus
@@ -16,7 +41,7 @@ an 8-bit K/V cache, four equal conversation slots (4 × 256K with 64 GB of RAM),
 
 | Branch | What it is | Status |
 |---|---|---|
-| **`slots`** (default) | `kv8-next` + equal slots + upstream's 17-23 Dec work + conversations on disk | ✅ in production |
+| **`slots`** (default) | `kv8-next` + equal slots + upstream's 17-23 Dec work + conversations on disk + 404 Engine's writing kernels | ✅ in production |
 | `kv8-next` | upstream `64a73ef` + KV8 | base of the other two |
 | `kv4v` | `kv8-next` + K as q8_0 and V as q4_0 | 🧪 experimental, answers change |
 | `main` | upstream, untouched | |
@@ -43,10 +68,10 @@ of every slot.
 
 ```
            upstream                                  this fork (Q4E_SLOT_TIER=1)
- slot 0  [ 256K: RAM + card cache       ]   slot 0  [ 128K: RAM + card cache ]
- slot 1  [ 32K on the cards ]               slot 1  [ 128K: RAM + card cache ]
- slot 2  [ 32K on the cards ]               slot 2  [ 128K: RAM + card cache ]
- slot 3  [ 32K on the cards ]               slot 3  [ 128K: RAM + card cache ]
+ slot 0  [ 768K: RAM + card cache       ]   slot 0  [ 256K: RAM + card cache ]
+ slot 1  [ 32K on the cards ]               slot 1  [ 256K: RAM + card cache ]
+ slot 2  [ 8K on the cards  ]               slot 2  [ 256K: RAM + card cache ]
+ slot 3  [ 8K on the cards  ]               slot 3  [ 256K: RAM + card cache ]
 ```
 
 Four agents (opencode subagents, for example) can now each work with a long context in parallel, instead of the long ones
@@ -90,19 +115,54 @@ They are switched on in the config (`Q4E_ON`, `Q4E_COUPLE`, `Q4E_DRAFT_RATE`, `-
 2× Tesla P100 16 GB, X99 board, Xeon E5-2673 v3, 64 GB DDR3, a SATA SSD, Proxmox (the engine in an LXC). Qwen4-35B-A3B
 UD-Q4_K_XL, cards at 165 W.
 
-**With the writing kernels of 404 Engine** (30 Dec 2026, KV8, 4 × 256K, disk on, 165 W a card, temperature 0, tok/s, one run each):
+### 30 Dec 2026: the writing kernels, before and after
 
-| | Before | Now |
+![Writing speed of this fork before and after the 404 Engine kernels](docs/fork-speed-1230.svg)
+
+Both engines on the same day with the same prompts: KV8, 4 × 256K, disk on, 165 W a card, temperature 0, **one run each**, tok/s.
+
+<a id="the-same-machine-upstreams-engine-beside-this-one"></a>
+
+| | This fork, before | **This fork, now** | Gain | Upstream's engine, same machine ¹ |
+|---|---:|---:|---:|---:|
+| Prose: how a stepper motor works | 139 | **225** | +62 % | 231 |
+| Python function with tests | 166 | **283** | +70 % | 263 |
+| Arithmetic, step by step | 176 | **345** | +96 % | 338 |
+| C ring buffer | 153 | **254** | +65 % | 274 |
+| History summary | 144 | **230** | +60 % | 247 |
+| Markdown table | 166 | **292** | +77 % | 317 |
+| Short story | 140 | **223** | +59 % | 245 |
+| Maths proof | 171 | **298** | +74 % | 302 |
+| Writing after a 20,584-token read | 147 | **239** | +62 % | 289 |
+| Writing after a 46,166-token read | 129 | **210** | +63 % | 224 |
+| Four chats at once, added up | 303 | **410** | +35 % | 410 |
+| Writing at 191K tokens of context ² | 133 | **221** | +67 % | not measured |
+| Four chats at once, each | 63-85 | **82-114** | | 89-113 |
+| Reading 46,166 tokens | 22.1 s | 22.0 s | the same | 20.1 s |
+
+¹ Upstream's `main` of 30 Dec (`2837ffa`): f16 rows, 256K + 32K + 8K + 8K, no disk. ² This row ran with `--lookup 7`, the others with `--lookup 4`.
+
+**All 15 replies of this test are the ones the engine before gave, to the last character.** At temperature 1 one chat wrote 189-275 tok/s;
+a tool call and a picture were right too.
+
+### 30 Dec 2026: six long conversations in four slots, reads and writes mixed
+
+40K, 61K, 62K, 79K, 121K and 191K tokens at their first turn, 23 requests, `--lookup 7`, one run each:
+
+| | Before | **Now** |
 |---|---:|---:|
-| One chat, eight short prompts | 139-176 | **222-345** |
-| Writing after a 20,584 / 46,166-token read | 147 / 129 | **239 / 210** |
-| Writing at 191K tokens of conversation | 133 | **221** |
-| Four chats at once, each | 63-85 | **82-114** |
-| Reading 46,166 tokens | 22.1 s | 22.0 s |
-| Six conversations of 40K-193K tokens, reads and writes mixed, 23 requests | 488 s | **462 s** |
+| The whole test | 488 s | **462 s** |
+| Hidden codes found | 20 of 20 | **20 of 20** |
+| Errors | 0 | **0** |
+| Returns from the disk | 16 | 15 |
+| A 3,000-token reply while three long prompts are read | 24 tok/s | **29 tok/s** |
+| Longest pause inside a reply | **13.7 s** | 17.5 s |
 
-All 15 replies of the short test are the ones the engine before gave, to the last character. In the test with six conversations both engines
-found 20 of 20 codes hidden in the texts, with 15-16 returns from the disk, and 21 of 23 replies were the same (that test ran with `--lookup 7`).
+Most of this test is reading, which is as fast as before, so the whole gains only 5 %. While others read long prompts, a conversation writes slowly and
+with pauses: that is the price of four long ones on two cards. 21 of the 23 replies were the same in both engines; the other two, one after the other in one
+conversation, had the right codes as well.
+
+### Earlier measurements
 
 **Four conversations of ~200K tokens at once, 4 × 256K slots** (23 Dec 2026, one run each):
 
