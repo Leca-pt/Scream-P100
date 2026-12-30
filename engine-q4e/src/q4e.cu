@@ -4989,6 +4989,7 @@ struct Engine {
 #else
                 CK(cudaGraphLaunch(graph_of(kc), kc.st));
 #endif
+                launched = true;
             }
 #ifdef Q4E_TITAN
         s_T = T <= titan_graph_t() ? T : 0;
@@ -5642,7 +5643,7 @@ class Served : public ServeEngine {
         // the conversation as read up to the prompt's last token but one (its checkpoint) parked, for the same prompt sent again or a
         // longer one that goes on from it (Q4E_PARK_PROMPT_MAX: of up to so many positions; 32768 until 29 Dec, when its copy came down to its new rows and its states: then a longer
         // conversation whose reply did not come back as it was written was read again from the last 65536 on, or whole when another one had been in slot 0)
-        static const int ppmax = std::getenv("Q4E_PARK_PROMPT_MAX") ? std::atoi(std::getenv("Q4E_PARK_PROMPT_MAX")) : INT_MAX;
+        static const int ppmax = std::getenv("Q4E_PARK_PROMPT_MAX") ? std::atoi(std::getenv("Q4E_PARK_PROMPT_MAX")) : 32768;
         if (ck_new && en.ck_pos > 0 && en.ck_pos <= ppmax && !en.k[0].slots.empty()) en.park_slot(0, true);
         return nxt;
     }
