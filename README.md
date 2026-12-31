@@ -5,7 +5,7 @@
 **A fork of [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) made for agentic work: Qwen4-35B-A3B on two Tesla P100 from 2016,
 with four conversations at once and 256K tokens of context for every one of them. This is the `slots` branch, the one running on my home server.**
 
-**4 × 256K** context · **222-345 tok/s** one chat · **410 tok/s** four chats together · **64 GB** of RAM
+**4 × 256K** context · **220-345 tok/s** new text and code, **~450 tok/s** on short Python tasks, one chat · **410 tok/s** four chats together · **64 GB** of RAM
 
 </div>
 
@@ -35,7 +35,7 @@ hidden in the texts to see whether anything gets lost or mixed up. **20 of 20 co
 > All the credit for the engine goes to [Megla123](https://github.com/Megla123) and the upstream project. This fork only adds
 > the three changes below, on top of upstream commit [`64a73ef`](https://github.com/Megla123/Scream-P100/commit/64a73ef) plus
 > some of its later `q4e` work: parking by swap, parks that never cost another conversation (17 Dec 2026), the reader in less
-> memory, sampled picks on the cards (22 Dec), the faster product for reading, `k_gemm3` (23 Dec), and the writing kernels of Junk GPU Lab's 404 Engine (30 Dec). `Q4E_PF_QSA2` is left out: it reads f16 rows, so it does not work with KV8. Upstream's own README follows further down.
+> memory, sampled picks on the cards (22 Dec), the faster product for reading, `k_gemm3` (23 Dec), and the writing kernels of Junk GPU Lab's 404 Engine (30 Dec) with its copying from the whole chat (31 Dec). `Q4E_PF_QSA2` is left out: it reads f16 rows, so it does not work with KV8. Upstream's own README follows further down.
 
 ## 🔀 Branches
 
@@ -110,10 +110,38 @@ four equal slots and the conversations on disk. Upstream's parking in shared pie
 They are switched on in the config (`Q4E_ON`, `Q4E_COUPLE`, `Q4E_DRAFT_RATE`, `--spec 7`, `--lookup 4`; see
 [the profile](profile/qwen4-35b-q4e-kv8-slots-4x256k-disk.template.json)); without these the engine is meant to write with its kernels from before.
 
+**31 Dec 2026:** prompt lookup searches the last 256K tokens, a whole slot, instead of 64K. That is 404 Engine's commit
+[`404e4c0`](https://github.com/junkgpulab/404-engine/commit/404e4c0), found by Moez2705. Thank you! It is always on.
+
 ## 📊 Measured on my setup
 
 2× Tesla P100 16 GB, X99 board, Xeon E5-2673 v3, 64 GB DDR3, a SATA SSD, Proxmox (the engine in an LXC). Qwen4-35B-A3B
-UD-Q4_K_XL, cards at 165 W.
+UD-Q4_K_XL, cards at 165 W until 30 Dec 2026 and at 175 W since 31 Dec.
+
+### 31 Dec 2026: copying from the whole conversation, at 175 W
+
+An agent often writes a file again that it read long ago. With the search over 256K tokens it finds the text there and writes it **27 % faster**.
+KV8, 4 × 256K, disk on, **175 W** a card, temperature 0, one chat, tok/s; two runs of each engine:
+
+| | Lookup over 64K | **Lookup over 256K** | 404 Engine, its own figures ¹ |
+|---|---:|---:|---:|
+| **Copying a file from far back in the prompt** ² | 300 / 301 | **376 / 386** | 400 |
+| 80 short Python tasks (HumanEval+), middle | 425 / 432 | 444 / 452 | 470 |
+| The same 80 tasks, fastest | 461 / 465 | 476 / 486 | 503 |
+| The same 80 tasks, how many reach 404 | 71 / 75 | 76 / 79 | 79 |
+| Prose: how a stepper motor works | 245 / 241 | 252 / 257 | 234-268 |
+| New Python program | 320 / 324 | 332 / 340 | 341 |
+
+**Only the first row is the change's own gain.** The 64K engine had been working for hours, the 256K one was freshly started; the 256K engine
+started again gave the same 443 / 451 in the 80 tasks, so the other ~4 % is most likely the fresh start. New prose about a file of 330,000 characters
+in the prompt ran at 223 / 220. All 83 replies were the same with both engines, to the last character.
+
+¹ From [its README](https://github.com/junkgpulab/404-engine) and [experiments](https://github.com/junkgpulab/404-engine/blob/main/EXPERIMENTS.md): another machine, 175 W, f16 rows, one chat of 64K (the copy: 256K).
+² A file of 6,000 characters with 330,000 characters of code behind it.
+
+**The code of the attention kernel.** A P100 keeps 128 KB of code going round, and 404 Engine got faster by fitting a layer's kernels into it. With KV8 our
+attention kernel (`k_w_attn3`) was 47-50 KB against 23-25 KB with f16 rows. It is 29-31 KB now, with the same results bit for bit. The speed did not
+change beyond the noise (+0.7 % on average), so this was not what held KV8 back.
 
 ### 30 Dec 2026: the writing kernels, before and after
 
