@@ -3412,6 +3412,56 @@ __global__ void __launch_bounds__(256, KH ? 2 : 1) k_w_attn3(const float* __rest
     for (int i = 0; i < 8; ++i) acc[i] = 0.f;
     for (int tile = blockIdx.x; tile < ntile; tile += gridDim.x) {
         const int j0 = tile * 32, jn = min(32, n - j0);
+#ifdef Q4E_KV8
+        // q8_0 rows: one way to a row (the card's or host memory's pointer, plain loads), the bytes and their scales kept as they are and
+        // turned to f16 on the way into shared memory (kvraw's values): the three ways of the f16 build, eight conversions each, made this
+        // kernel 50 KB, and an SM keeps 128 KB of code (bench/mb_icap)
+        const int d4 = threadIdx.x & 63;
+        char4 kr[8], vr[8];
+        unsigned short ksc[8], vsc[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int j = (threadIdx.x >> 6) + 4 * u;
+            kr[u] = vr[u] = make_char4(0, 0, 0, 0), ksc[u] = vsc[u] = 0;
+            if (j >= jn) continue;
+            const __half *kp = K, *vp = V;
+            size_t row;
+            if (rl) {
+                const int r = rl[j0 + j];
+                if (r < 0) kp = kt.Kh, vp = kt.Vh;
+                row = (size_t) (r < 0 ? ~r : r);
+            } else {
+                const int p = plist ? plist[j0 + j] : j0 + j;
+                row = (size_t) p;
+                if (bt) {
+                    const int s = bt[p >> 2];
+                    if (s >= 0) {
+                        if (d4 == 0 && kt.ref) kt.ref[s] = 1;   // (the clock: a row's slot marked as read)
+                        row = (size_t) s * 4 + (p & 3);
+                    } else kp = kt.Kh, vp = kt.Vh;
+                }
+            }
+            kp += row * KVS, vp += row * KVS;
+            kr[u] = ((const char4*) kp)[d4], vr[u] = ((const char4*) vp)[d4];
+            ksc[u] = ((const unsigned short*) kp)[128 + (d4 >> 3)], vsc[u] = ((const unsigned short*) vp)[128 + (d4 >> 3)];
+        }
+        auto stage = [&](const char4* q, const unsigned short* sc) {
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const int j = (threadIdx.x >> 6) + 4 * u, d = 4 * d4;
+                const float f = __half2float(__ushort_as_half(sc[u]));
+                const __half2 a = __floats2half2_rn((float) q[u].x * f, (float) q[u].y * f), b = __floats2half2_rn((float) q[u].z * f, (float) q[u].w * f);
+                if (KH) *(half2*) &kvh[j][d] = a, *(half2*) &kvh[j][d + 2] = b;
+                else {
+                    const float2 x = __half22float2(a), y = __half22float2(b);
+                    kv[j][d] = x.x, kv[j][d + 1] = x.y, kv[j][d + 2] = y.x, kv[j][d + 3] = y.y;
+                }
+            }
+        };
+        __syncthreads();
+        stage(kr, ksc);
+        __syncthreads();
+#else
         // the tile's K and V rows: 8 float4 a thread each, all loads issued at once (V's kept in registers until the scores are done)
         float4 kr[8], vr[8];
 #pragma unroll
@@ -3453,6 +3503,7 @@ __global__ void __launch_bounds__(256, KH ? 2 : 1) k_w_attn3(const float* __rest
             } else kv[j][d] = kr[u].x, kv[j][d + 1] = kr[u].y, kv[j][d + 2] = kr[u].z, kv[j][d + 3] = kr[u].w;
         }
         __syncthreads();
+#endif
         float sv = 0.f;
 #pragma unroll 8
         for (int d = 0; d < 256; d += 4) {
@@ -3480,6 +3531,9 @@ __global__ void __launch_bounds__(256, KH ? 2 : 1) k_w_attn3(const float* __rest
         m = nm;
         es[h][lane] = ev * fc;
         __syncthreads();
+#ifdef Q4E_KV8
+        stage(vr, vsc);
+#else
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int e = threadIdx.x + 256 * u, j = e >> 6, d = 4 * (e & 63);
@@ -3488,6 +3542,7 @@ __global__ void __launch_bounds__(256, KH ? 2 : 1) k_w_attn3(const float* __rest
                 *(half2*) &kvh[j][d + 2] = __floats2half2_rn(vr[u].z, vr[u].w);
             } else kv[j][d] = vr[u].x, kv[j][d + 1] = vr[u].y, kv[j][d + 2] = vr[u].z, kv[j][d + 3] = vr[u].w;
         }
+#endif
         __syncthreads();
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[i] *= fo;
