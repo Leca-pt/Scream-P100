@@ -28,7 +28,7 @@ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std:
 
 constexpr int TOPK_N = 64;      // a sampled token's candidates, as Strata's sampled path keeps them
 constexpr int PEN_CAP = 4096;   // penalty_last_n at most
-constexpr int LOOKUP_SCAN = 1 << 16;   // prompt lookup looks this far back (a scan of 768k tokens a window costs ~10 ms)
+constexpr int LOOKUP_SCAN = 1 << 18;   // prompt lookup looks this far back: 256K, a whole slot (404 Engine commit 404e4c0, from Moez2705; was 1 << 16; a scan of 768k tokens a window costs ~10 ms)
 constexpr double PP_EVERY_MS = 200;    // PP lines at most this often (the last chunk's always)
 
 bool whole(const std::string& v, long long& out) {
